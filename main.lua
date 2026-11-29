@@ -26,7 +26,6 @@ local LEVEL_NAMES = {
   [3] = "Stufe 3: Feuerwehr/Master",
 }
 
--- Direkte Typ- und Ausgangs-Optionen (statt rohem Side-Blödsinn)
 local ENTRY_TYPES = {
   "MELDER (M)",
   "HANDMELDER (H)",
@@ -81,23 +80,66 @@ local function writeAll(path, content, append)
 end
 
 --------------------------------------------------------------------------------
+-- Network Redstone Helpers
+--------------------------------------------------------------------------------
+local function scanRedstoneBlocks()
+  local list = {}
+  for addr, ctype in component.list("redstone") do
+    list[#list + 1] = {
+      address = tostring(addr),
+      short = tostring(addr):sub(1, 8),
+      ctype = tostring(ctype or "redstone"),
+    }
+  end
+  table.sort(list, function(a, b) return a.address < b.address end)
+  return list
+end
+
+local function getRedstoneProxy(address)
+  if address and #tostring(address) > 0 then
+    local ok, proxy = pcall(component.proxy, tostring(address))
+    if ok and proxy then
+      return proxy
+    end
+  end
+  return nil
+end
+
+local function isOutputEntryType(entryType)
+  return entryType == "RWA OUT"
+    or entryType == "FST OUT"
+    or entryType == "ZUKO OUT"
+    or entryType == "EMA OUT"
+    or entryType == "HORN OUT"
+end
+
+local function roleFromEntryType(entryType)
+  if entryType == "RWA OUT" then return "RWA" end
+  if entryType == "FST OUT" then return "FST" end
+  if entryType == "ZUKO OUT" then return "ZUKO" end
+  if entryType == "EMA OUT" then return "EMA" end
+  if entryType == "HORN OUT" then return "HORN" end
+  return "NONE"
+end
+
+--------------------------------------------------------------------------------
 -- State & Wizard Data
 --------------------------------------------------------------------------------
 local function defaultDetectors()
   return {
-    { id = "M-01", kind = "M", entryType = "MELDER (M)", name = "Flur Nord Decke", floor = "EG", group = "MG-01", side = 0, triggered = false, latched = false, disabled = false },
-    { id = "M-02", kind = "M", entryType = "MELDER (M)", name = "Serverraum Rauch", floor = "UG", group = "MG-02", side = 0, triggered = false, latched = false, disabled = false },
-    { id = "H-01", kind = "H", entryType = "HANDMELDER (H)", name = "Ausgang Ost Hand", floor = "EG", group = "MG-03", side = 0, triggered = false, latched = false, disabled = false },
+    { id = "M-01", kind = "M", entryType = "MELDER (M)", name = "Flur Nord Decke", floor = "EG", group = "MG-01", address = "", side = 0, triggered = false, latched = false, disabled = false },
+    { id = "M-02", kind = "M", entryType = "MELDER (M)", name = "Serverraum Rauch", floor = "UG", group = "MG-02", address = "", side = 0, triggered = false, latched = false, disabled = false },
+    { id = "H-01", kind = "H", entryType = "HANDMELDER (H)", name = "Ausgang Ost Hand", floor = "EG", group = "MG-03", address = "", side = 0, triggered = false, latched = false, disabled = false },
   }
 end
 
 local function defaultOutputs()
   return {
-    { id = "OUT-1", entryType = "RWA OUT",  role = "RWA",  name = "RWA Dachklappe",  floor = "DG", group = "AG-01", side = 5 },
-    { id = "OUT-2", entryType = "FST OUT",  role = "FST",  name = "Feststellanlage", floor = "EG", group = "AG-01", side = 1 },
-    { id = "OUT-3", entryType = "ZUKO OUT", role = "ZUKO", name = "Fluchttuer ZuKo", floor = "EG", group = "AG-02", side = 2 },
-    { id = "OUT-4", entryType = "EMA OUT",  role = "EMA",  name = "EMA Abschaltung", floor = "ALL", group = "AG-02", side = 3 },
-    { id = "OUT-5", entryType = "HORN OUT", role = "HORN", name = "Signalgeber/Blitz", floor = "ALL", group = "AG-03", side = 4 },
+    { id = "OUT-1", entryType = "RWA OUT",  role = "RWA",  name = "RWA Dachklappe",  floor = "DG", group = "AG-01", address = "", side = 5 },
+    { id = "OUT-2", entryType = "FST OUT",  role = "FST",  name = "Feststellanlage", floor = "EG", group = "AG-01", address = "", side = 1 },
+    { id = "OUT-3", entryType = "ZUKO OUT", role = "ZUKO", name = "Fluchttuer ZuKo", floor = "EG", group = "AG-02", address = "", side = 2 },
+    { id = "OUT-4", entryType = "EMA OUT",  role = "EMA",  name = "EMA Abschaltung", floor = "ALL", group = "AG-02", address = "", side = 3 },
+    { id = "OUT-5", entryType = "HORN OUT", role = "HORN", name = "Signalgeber/Blitz", floor = "ALL", group = "AG-03", address = "", side = 4 },
   }
 end
 
@@ -116,21 +158,27 @@ local state = {
   overrideEMA = nil,
   detectors = defaultDetectors(),
   outputs = defaultOutputs(),
+  ioBlocks = {},
   lastInputHigh = {},
   logs = {},
   confirmAction = nil,
   confirmTitle = "",
   confirmDetail = "",
-  -- Step-by-Step Wizard Zustand (Schritte 1..5)
+  -- Blink-Test fuer Ausgaenge im Netzwerk
+  blinkTarget = nil, -- { address = "...", side = 0, untilTime = 0 }
+  -- 6-Schritte-Wizard + Auto-Learn
   wizard = {
     active = false,
-    step = 1, -- 1: Typ, 2: Name, 3: Etage, 4: Meldegruppe, 5: Redstone-Seite/ID
+    step = 1,
     entryType = "MELDER (M)",
     name = "",
     floor = "EG",
     group = "MG-01",
+    address = "",
     side = 0,
     id = "",
+    learning = false,
+    learnBaseline = {},
   },
 }
 
@@ -156,21 +204,9 @@ local function appendLog(category, message)
   writeAll(LOG_FILE, line .. "\n", true)
 end
 
-local function isOutputEntryType(entryType)
-  return entryType == "RWA OUT"
-    or entryType == "FST OUT"
-    or entryType == "ZUKO OUT"
-    or entryType == "EMA OUT"
-    or entryType == "HORN OUT"
-end
-
-local function roleFromEntryType(entryType)
-  if entryType == "RWA OUT" then return "RWA" end
-  if entryType == "FST OUT" then return "FST" end
-  if entryType == "ZUKO OUT" then return "ZUKO" end
-  if entryType == "EMA OUT" then return "EMA" end
-  if entryType == "HORN OUT" then return "HORN" end
-  return "NONE"
+local function shortAddr(addr)
+  if not addr or #tostring(addr) == 0 then return "NICHT-GEMAPPT" end
+  return tostring(addr):sub(1, 8)
 end
 
 local function saveState()
@@ -185,15 +221,15 @@ local function saveState()
   }
 
   for i, d in ipairs(state.detectors) do
-    lines[#lines + 1] = string.format("det_%d=%s|%s|%s|%s|%s|%s|%s|%d",
+    lines[#lines + 1] = string.format("det_%d=%s|%s|%s|%s|%s|%s|%s|%d|%s",
       i, d.id, d.kind, tostring(d.latched), tostring(d.disabled),
-      d.floor or "EG", d.group or "MG-01", d.name or "", tonumber(d.side) or 0)
+      d.floor or "EG", d.group or "MG-01", d.name or "", tonumber(d.side) or 0, d.address or "")
   end
 
   for i, o in ipairs(state.outputs) do
-    lines[#lines + 1] = string.format("out_%d=%s|%s|%s|%s|%s|%d|%s",
+    lines[#lines + 1] = string.format("out_%d=%s|%s|%s|%s|%s|%d|%s|%s",
       i, o.id, o.entryType or (o.role .. " OUT"), o.role or "RWA",
-      o.floor or "EG", o.group or "AG-01", tonumber(o.side) or 0, o.name or "")
+      o.floor or "EG", o.group or "AG-01", tonumber(o.side) or 0, o.name or "", o.address or "")
   end
 
   writeAll(STATE_FILE, table.concat(lines, "\n") .. "\n", false)
@@ -201,6 +237,8 @@ end
 
 local function loadState()
   ensureDirs()
+  state.ioBlocks = scanRedstoneBlocks()
+
   local rawLog = readAll(LOG_FILE)
   if rawLog then
     for line in rawLog:gmatch("[^\r\n]+") do
@@ -229,7 +267,8 @@ local function loadState()
           local dIdx = tonumber(k:match("^det_(%d+)$"))
           if dIdx then
             hasDet = true
-            local id, kind, latched, disabled, floor, grp, name, side = v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|?(.*)$")
+            local id, kind, latched, disabled, floor, grp, name, side, addr =
+              v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|?(.*)$")
             if id and kind then
               detByIdx[dIdx] = {
                 id = id,
@@ -239,6 +278,7 @@ local function loadState()
                 floor = (floor and #floor > 0) and floor or "EG",
                 group = (grp and #grp > 0) and grp or "MG-01",
                 side = tonumber(side) or 0,
+                address = addr or "",
                 triggered = (latched == "true"),
                 latched = (latched == "true"),
                 disabled = (disabled == "true"),
@@ -249,7 +289,8 @@ local function loadState()
           local oIdx = tonumber(k:match("^out_(%d+)$"))
           if oIdx then
             hasOut = true
-            local id, etype, role, floor, grp, side, name = v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
+            local id, etype, role, floor, grp, side, name, addr =
+              v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|?(.*)$")
             if id and role then
               outByIdx[oIdx] = {
                 id = id,
@@ -259,6 +300,7 @@ local function loadState()
                 group = (grp and #grp > 0) and grp or "AG-01",
                 side = tonumber(side) or 0,
                 name = (name and #name > 0) and name or id,
+                address = addr or "",
               }
             end
           end
@@ -295,25 +337,19 @@ local function clearLogFile()
 end
 
 --------------------------------------------------------------------------------
--- Redstone Control
+-- Redstone Control (Netzwerk-IO-Blocks)
 --------------------------------------------------------------------------------
-local function getRedstone()
-  if component.isAvailable("redstone") then
-    return component.redstone
-  end
-  return nil
-end
-
 local lastRedstoneValues = {}
 
-local function setSideSignal(side, strength)
-  local rs = getRedstone()
+local function setOutputSignal(address, side, strength)
+  local rs = getRedstoneProxy(address)
   if not rs then return false end
   strength = math.max(0, math.min(15, math.floor(strength or 0)))
-  if lastRedstoneValues[side] ~= strength then
+  local key = tostring(address) .. ":" .. tostring(side)
+  if lastRedstoneValues[key] ~= strength then
     local ok = pcall(rs.setOutput, side, strength)
     if ok then
-      lastRedstoneValues[side] = strength
+      lastRedstoneValues[key] = strength
       return true
     end
   end
@@ -340,24 +376,91 @@ local function computeOutputs()
   local hornOn = state.alarmActive and (not state.alarmAcked)
 
   local outByRole = { FST = 0, ZUKO = 0, EMA = 0, HORN = 0, RWA = 0 }
-  local sideStrength = {}
+  local activeTargets = {}
 
   for _, o in ipairs(state.outputs) do
     local sig = roleSignal(o.role, emergency, hornOn)
     if outByRole[o.role] ~= nil then
       outByRole[o.role] = math.max(outByRole[o.role], sig)
     end
+    local addrKey = tostring(o.address or "")
     local s = tonumber(o.side)
-    if s and s >= 0 and s <= 5 then
-      sideStrength[s] = math.max(sideStrength[s] or 0, sig)
+    if #addrKey > 0 and s and s >= 0 and s <= 5 then
+      activeTargets[addrKey] = activeTargets[addrKey] or {}
+      activeTargets[addrKey][s] = math.max(activeTargets[addrKey][s] or 0, sig)
     end
   end
 
-  for side = 0, 5 do
-    setSideSignal(side, sideStrength[side] or 0)
+  -- Falls im Wizard ein IO-Blink-Test aktiv ist, kurz Signal 15 ausgeben
+  if state.blinkTarget then
+    if computer.uptime() <= state.blinkTarget.untilTime then
+      local bAddr = tostring(state.blinkTarget.address or "")
+      local bSide = tonumber(state.blinkTarget.side) or 0
+      if #bAddr > 0 then
+        activeTargets[bAddr] = activeTargets[bAddr] or {}
+        activeTargets[bAddr][bSide] = 15
+      end
+    else
+      state.blinkTarget = nil
+    end
+  end
+
+  for addrKey, sideMap in pairs(activeTargets) do
+    for side = 0, 5 do
+      setOutputSignal(addrKey, side, sideMap[side] or 0)
+    end
   end
 
   return outByRole
+end
+
+--------------------------------------------------------------------------------
+-- Auto-Learn (Signal im Netzwerk erkennen)
+--------------------------------------------------------------------------------
+local syncWizardInputForStep
+
+local function beginSignalLearn()
+  state.ioBlocks = scanRedstoneBlocks()
+  local baseline = {}
+  for _, blk in ipairs(state.ioBlocks) do
+    local rs = getRedstoneProxy(blk.address)
+    if rs then
+      for side = 0, 5 do
+        local ok, val = pcall(rs.getInput, side)
+        baseline[blk.address .. ":" .. side] = (ok and type(val) == "number") and val or 0
+      end
+    end
+  end
+  state.wizard.active = true
+  state.wizard.learning = true
+  state.wizard.learnBaseline = baseline
+  appendLog("WIZARD", "Auto-Learn aktiv: Warte auf Redstone-Signal im Netzwerk...")
+end
+
+local function pollSignalLearn()
+  if not state.wizard.learning then return false end
+  for _, blk in ipairs(state.ioBlocks) do
+    local rs = getRedstoneProxy(blk.address)
+    if rs then
+      for side = 0, 5 do
+        local ok, val = pcall(rs.getInput, side)
+        local curVal = (ok and type(val) == "number") and val or 0
+        local baseVal = state.wizard.learnBaseline[blk.address .. ":" .. side] or 0
+        if curVal > 0 and curVal > baseVal then
+          state.wizard.address = blk.address
+          state.wizard.side = side
+          state.wizard.learning = false
+          state.wizard.step = 6
+          if syncWizardInputForStep then
+            syncWizardInputForStep()
+          end
+          appendLog("WIZARD", string.format("Signal erkannt -> IO:%s Seite %d", shortAddr(blk.address), side))
+          return true
+        end
+      end
+    end
+  end
+  return false
 end
 
 --------------------------------------------------------------------------------
@@ -374,6 +477,7 @@ local function setAuthLevel(level, reason)
     if state.authLevel < 2 then
       state.activeTab = "betrieb"
       state.wizard.active = false
+      state.wizard.learning = false
       if state.confirmAction == "delete_detector" or state.confirmAction == "delete_output" then
         state.confirmAction = nil
       end
@@ -443,8 +547,8 @@ local function triggerDetector(idx, sourceLabel)
   state.alarmAcked = false
   appendLog(
     state.testMode and "TESTALARM" or "ALARM",
-    string.format("Melder %s [%s | %s | %s] %s ausgeloest%s",
-      d.id, d.kind, d.floor or "-", d.group or "-", d.name,
+    string.format("Melder %s [%s|%s|%s|%s] %s ausgeloest%s",
+      d.id, d.kind, d.floor or "-", d.group or "-", shortAddr(d.address), d.name,
       sourceLabel and (" [" .. sourceLabel .. "]") or "")
   )
   computeOutputs()
@@ -452,19 +556,25 @@ local function triggerDetector(idx, sourceLabel)
 end
 
 local function pollRedstoneInputs()
-  local rs = getRedstone()
-  if not rs then return false end
+  if state.wizard.learning then
+    return pollSignalLearn()
+  end
   local changed = false
   for idx, d in ipairs(state.detectors) do
+    local addr = tostring(d.address or "")
     local s = tonumber(d.side)
-    if s and s >= 0 and s <= 5 and not d.disabled then
-      local ok, val = pcall(rs.getInput, s)
-      local isHigh = ok and type(val) == "number" and val > 0
-      local wasHigh = state.lastInputHigh[s] == true
-      state.lastInputHigh[s] = isHigh
-      if isHigh and not wasHigh then
-        triggerDetector(idx, "IN-S" .. s)
-        changed = true
+    if #addr > 0 and s and s >= 0 and s <= 5 and not d.disabled then
+      local rs = getRedstoneProxy(addr)
+      if rs then
+        local ok, val = pcall(rs.getInput, s)
+        local isHigh = ok and type(val) == "number" and val > 0
+        local inputKey = addr .. ":" .. tostring(s)
+        local wasHigh = state.lastInputHigh[inputKey] == true
+        state.lastInputHigh[inputKey] = isHigh
+        if isHigh and not wasHigh then
+          triggerDetector(idx, "IO:" .. shortAddr(addr) .. "/S" .. s)
+          changed = true
+        end
       end
     end
   end
@@ -503,7 +613,7 @@ local function resetSystem()
   end
   computeOutputs()
   saveState()
-  return true, remainingLatched and "Handmelder (H) noch eingerastet!" or "System zurueckgesetzt"
+  return true
 end
 
 local function unlatchHandDetector(idx)
@@ -535,14 +645,17 @@ local function toggleDetectorDisabled(idx)
 end
 
 local function startWizard(defaultType)
+  state.ioBlocks = scanRedstoneBlocks()
   local et = defaultType or "MELDER (M)"
   local isOut = isOutputEntryType(et)
   state.wizard.active = true
+  state.wizard.learning = false
   state.wizard.step = 1
   state.wizard.entryType = et
   state.wizard.name = ""
   state.wizard.floor = "EG"
   state.wizard.group = isOut and "AG-01" or "MG-01"
+  state.wizard.address = (state.ioBlocks[1] and state.ioBlocks[1].address) or ""
   state.wizard.side = (et == "RWA OUT" and 5)
     or (et == "FST OUT" and 1)
     or (et == "ZUKO OUT" and 2)
@@ -554,9 +667,11 @@ end
 
 local function finishWizard()
   local w = state.wizard
+  w.learning = false
   local nameClean = tostring(w.name or ""):gsub("^%s+", ""):gsub("%s+$", "")
   local floorClean = tostring(w.floor or "EG"):gsub("^%s+", ""):gsub("%s+$", "")
   local groupClean = tostring(w.group or "MG-01"):gsub("^%s+", ""):gsub("%s+$", "")
+  local addrClean = tostring(w.address or ""):gsub("^%s+", ""):gsub("%s+$", "")
   local sideNum = math.max(0, math.min(5, math.floor(tonumber(w.side) or 0)))
 
   if isOutputEntryType(w.entryType) then
@@ -573,11 +688,12 @@ local function finishWizard()
       name = (#nameClean > 0) and nameClean or (w.entryType .. " " .. nextNum),
       floor = (#floorClean > 0) and floorClean or "EG",
       group = (#groupClean > 0) and groupClean or "AG-01",
+      address = addrClean,
       side = sideNum,
     }
     state.selectedOutput = #state.outputs
-    appendLog("WIZARD", string.format("Ausgang angelegt: %s [%s | %s | %s] %s",
-      idClean, w.entryType, floorClean, groupClean, state.outputs[#state.outputs].name))
+    appendLog("WIZARD", string.format("Ausgang %s [%s | %s | %s | IO:%s/S%d] angelegt",
+      idClean, w.entryType, floorClean, groupClean, shortAddr(addrClean), sideNum))
   else
     local kind = (w.entryType == "HANDMELDER (H)") and "H" or "M"
     local nextNum = #state.detectors + 1
@@ -592,14 +708,15 @@ local function finishWizard()
       name = (#nameClean > 0) and nameClean or ((kind == "H" and "Handmelder " or "Melder ") .. nextNum),
       floor = (#floorClean > 0) and floorClean or "EG",
       group = (#groupClean > 0) and groupClean or "MG-01",
+      address = addrClean,
       side = sideNum,
       triggered = false,
       latched = false,
       disabled = false,
     }
     state.selectedDetector = #state.detectors
-    appendLog("WIZARD", string.format("Melder angelegt: %s [%s | %s | %s] %s",
-      idClean, w.entryType, floorClean, groupClean, state.detectors[#state.detectors].name))
+    appendLog("WIZARD", string.format("Melder %s [%s | %s | %s | IO:%s/S%d] angelegt",
+      idClean, w.entryType, floorClean, groupClean, shortAddr(addrClean), sideNum))
   end
 
   w.active = false
@@ -630,7 +747,6 @@ local btnTabBetrieb = window:addChild(GUI.roundedButton(82, 2, 11, 1, C_ACCENT, 
 local btnTabConfig  = window:addChild(GUI.roundedButton(94, 2, 11, 1, C_BTN, C_TEXT, 0x1C7ED6, C_TEXT, "Config"))
 
 local refreshUI
-local syncWizardInputForStep
 
 btnTabBetrieb.onTouch = function()
   touchActivity()
@@ -644,6 +760,7 @@ btnTabConfig.onTouch = function()
     refreshUI()
     return
   end
+  state.ioBlocks = scanRedstoneBlocks()
   state.activeTab = "config"
   refreshUI()
 end
@@ -778,14 +895,13 @@ for i = 1, 8 do
 end
 
 --------------------------------------------------------------------------------
--- Tab 2: Config mit detailliertem Step-by-Step-Wizard
+-- Tab 2: Config mit 6-Schritte-Wizard, Auto-Learn & IO-Blink-Test
 --------------------------------------------------------------------------------
 local configGroup = window:addChild(GUI.container(1, 6, 100, 30))
 
--- Linke Seite: Detaillierter Step-by-Step-Wizard
 local wizPanel       = configGroup:addChild(GUI.panel(2, 1, 54, 27, C_PANEL))
-local wizTitle       = configGroup:addChild(GUI.text(4, 2, C_TEXT, "STEP-BY-STEP WIZARD (MELDER / HANDMELDER / OUT)"))
-local wizStepBadge   = configGroup:addChild(GUI.text(4, 4, C_ACCENT, "Schritt 1/5: Typ / Funktion waehlen"))
+local wizTitle       = configGroup:addChild(GUI.text(4, 2, C_TEXT, "WIZARD: NETZWERK-IO IDENTIFIZIEREN & MAPPEN"))
+local wizStepBadge   = configGroup:addChild(GUI.text(4, 4, C_ACCENT, "Schritt 1/6: Typ / Funktion waehlen"))
 local wizSummaryTxt  = configGroup:addChild(GUI.text(4, 6, C_MUTED, ""))
 
 local btnWizStart    = configGroup:addChild(GUI.roundedButton(4, 8, 22, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Neuer Wizard-Start"))
@@ -795,16 +911,23 @@ local btnWizTypePrev = configGroup:addChild(GUI.roundedButton(4, 10, 10, 1, C_BT
 local btnWizTypeNext = configGroup:addChild(GUI.roundedButton(15, 10, 10, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Typ >"))
 local wizTypeValue   = configGroup:addChild(GUI.text(27, 10, C_TEXT, "MELDER (M)"))
 
-local wizFieldLabel  = configGroup:addChild(GUI.text(4, 13, C_TEXT, "Eingabe fuer aktuellen Schritt:"))
-local wizInput       = configGroup:addChild(GUI.input(4, 15, 46, 1, C_BG_DARK, C_TEXT, C_MUTED, C_BG_DARK, C_TEXT, "", "Wert eingeben..."))
+local btnWizIoPrev   = configGroup:addChild(GUI.roundedButton(4, 12, 12, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "< IO-Block"))
+local btnWizIoNext   = configGroup:addChild(GUI.roundedButton(17, 12, 12, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "IO-Block >"))
+local wizIoValue     = configGroup:addChild(GUI.text(30, 12, C_TEXT, "IO: NICHT-GEMAPPT"))
 
-local btnWizBack     = configGroup:addChild(GUI.roundedButton(4, 18, 14, 1, C_BTN, C_TEXT, 0x495057, C_TEXT, "< Zurueck"))
-local btnWizNext     = configGroup:addChild(GUI.roundedButton(20, 18, 16, 1, C_ACCENT, C_TEXT, 0x1C7ED6, C_TEXT, "Weiter >"))
-local btnWizFinish   = configGroup:addChild(GUI.roundedButton(38, 18, 14, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Fertigstellen"))
+-- Direkte Hardware-Identifikation im Netzwerk:
+local btnWizLearn    = configGroup:addChild(GUI.roundedButton(4, 14, 24, 1, C_WARN, C_TEXT, 0xF08C00, C_TEXT, "Auto-Learn (Signal)"))
+local btnWizBlink    = configGroup:addChild(GUI.roundedButton(30, 14, 22, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "IO Blink-Test (2s)"))
 
-local wizHelp1 = configGroup:addChild(GUI.text(4, 21, C_MUTED, "1. Typ: Melder (M), Handmelder (H), RWA/FST/ZUKO/EMA/HORN OUT"))
-local wizHelp2 = configGroup:addChild(GUI.text(4, 22, C_MUTED, "2. Name  3. Etage (z.B. EG, OG1, UG)  4. Meldegruppe (z.B. MG-01)"))
-local wizHelp3 = configGroup:addChild(GUI.text(4, 23, C_MUTED, "5. Redstone-Seite (0..5) & optional eigene ID (z.B. M-04 / RWA-01)"))
+local wizFieldLabel  = configGroup:addChild(GUI.text(4, 16, C_TEXT, "Eingabe fuer aktuellen Schritt:"))
+local wizInput       = configGroup:addChild(GUI.input(4, 17, 46, 1, C_BG_DARK, C_TEXT, C_MUTED, C_BG_DARK, C_TEXT, "", "Wert eingeben..."))
+
+local btnWizBack     = configGroup:addChild(GUI.roundedButton(4, 20, 14, 1, C_BTN, C_TEXT, 0x495057, C_TEXT, "< Zurueck"))
+local btnWizNext     = configGroup:addChild(GUI.roundedButton(20, 20, 16, 1, C_ACCENT, C_TEXT, 0x1C7ED6, C_TEXT, "Weiter >"))
+local btnWizFinish   = configGroup:addChild(GUI.roundedButton(38, 20, 14, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Fertigstellen"))
+
+local wizHelp1 = configGroup:addChild(GUI.text(4, 23, C_MUTED, "Tipp Melder: 'Auto-Learn' druecken -> Melder ausloesen -> Block+Seite erkannt!"))
+local wizHelp2 = configGroup:addChild(GUI.text(4, 24, C_MUTED, "Tipp Ausgang: IO-Block waehlen -> 'IO Blink-Test' -> RWA/Hupe blinkt kurz."))
 
 local function saveCurrentStepInputToWizard()
   local w = state.wizard
@@ -816,6 +939,11 @@ local function saveCurrentStepInputToWizard()
   elseif w.step == 4 then
     if #val > 0 then w.group = val end
   elseif w.step == 5 then
+    local trimmed = val:gsub("^%s+", ""):gsub("%s+$", "")
+    if #trimmed > 0 then
+      w.address = trimmed
+    end
+  elseif w.step == 6 then
     local sidePart, idPart = val:match("^%s*([0-5])%s*,%s*(.-)%s*$")
     if sidePart then
       w.side = tonumber(sidePart) or 0
@@ -834,19 +962,22 @@ end
 syncWizardInputForStep = function()
   local w = state.wizard
   if w.step == 1 then
-    wizFieldLabel.text = "Schritt 1: Waehle Typ/Funktion mit '< Typ' / 'Typ >' (oder direkt eingeben):"
+    wizFieldLabel.text = "Schritt 1: Typ waehlen (< Typ / Typ >):"
     wizInput.text = w.entryType
   elseif w.step == 2 then
-    wizFieldLabel.text = "Schritt 2: Name des Melders / Ausgangs (z.B. Flur Rauch / RWA Dach):"
+    wizFieldLabel.text = "Schritt 2: Name (z.B. Rauchmelder Serverraum / RWA Dach):"
     wizInput.text = w.name
   elseif w.step == 3 then
     wizFieldLabel.text = "Schritt 3: Etage (z.B. EG, OG1, UG, DG):"
     wizInput.text = w.floor
   elseif w.step == 4 then
-    wizFieldLabel.text = "Schritt 4: Meldegruppe / Bereich (z.B. MG-01, Zone Nord):"
+    wizFieldLabel.text = "Schritt 4: Meldegruppe (z.B. MG-01, AG-01):"
     wizInput.text = w.group
   elseif w.step == 5 then
-    wizFieldLabel.text = "Schritt 5: Redstone-Seite 0..5 (optional 'Seite, ID', z.B. '5, RWA-02'):"
+    wizFieldLabel.text = "Schritt 5: Netzwerk-IO-Block (< IO-Block / Auto-Learn):"
+    wizInput.text = w.address
+  elseif w.step == 6 then
+    wizFieldLabel.text = "Schritt 6: Seite 0..5 (optional 'Seite, ID', z.B. '2, M-05'):"
     wizInput.text = tostring(w.side) .. ((w.id and #w.id > 0) and (", " .. w.id) or "")
   end
 end
@@ -862,7 +993,43 @@ end
 btnWizCancel.onTouch = function()
   touchActivity()
   state.wizard.active = false
+  state.wizard.learning = false
   appendLog("WIZARD", "Wizard abgebrochen")
+  refreshUI()
+end
+
+btnWizLearn.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Auto-Learn") then refreshUI() return end
+  saveCurrentStepInputToWizard()
+  if state.wizard.learning then
+    state.wizard.learning = false
+  else
+    beginSignalLearn()
+  end
+  refreshUI()
+end
+
+btnWizBlink.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "IO Blink-Test") then refreshUI() return end
+  saveCurrentStepInputToWizard()
+  if not state.wizard.address or #state.wizard.address == 0 then
+    state.ioBlocks = scanRedstoneBlocks()
+    if state.ioBlocks[1] then
+      state.wizard.address = state.ioBlocks[1].address
+    end
+  end
+  if state.wizard.address and #state.wizard.address > 0 then
+    state.blinkTarget = {
+      address = state.wizard.address,
+      side = tonumber(state.wizard.side) or 0,
+      untilTime = computer.uptime() + 2.0,
+    }
+    appendLog("WIZARD", string.format("Blink-Test (2s) -> IO:%s Seite %d",
+      shortAddr(state.wizard.address), tonumber(state.wizard.side) or 0))
+    computeOutputs()
+  end
   refreshUI()
 end
 
@@ -882,8 +1049,37 @@ local function cycleWizardType(dir)
   refreshUI()
 end
 
+local function cycleWizardIoBlock(dir)
+  touchActivity()
+  if not requireMinLevel(2, "Netzwerk-IO-Block") then refreshUI() return end
+  state.ioBlocks = scanRedstoneBlocks()
+  state.wizard.active = true
+  if #state.ioBlocks == 0 then
+    state.wizard.address = ""
+    if state.wizard.step == 5 then wizInput.text = "" end
+    refreshUI()
+    return
+  end
+
+  local curIdx = 0
+  for i, blk in ipairs(state.ioBlocks) do
+    if blk.address == state.wizard.address then
+      curIdx = i
+      break
+    end
+  end
+  local nextIdx = ((curIdx - 1 + dir) % #state.ioBlocks) + 1
+  state.wizard.address = state.ioBlocks[nextIdx].address
+  if state.wizard.step == 5 then
+    wizInput.text = state.wizard.address
+  end
+  refreshUI()
+end
+
 btnWizTypePrev.onTouch = function() cycleWizardType(-1) end
 btnWizTypeNext.onTouch = function() cycleWizardType(1) end
+btnWizIoPrev.onTouch   = function() cycleWizardIoBlock(-1) end
+btnWizIoNext.onTouch   = function() cycleWizardIoBlock(1) end
 
 btnWizBack.onTouch = function()
   touchActivity()
@@ -900,7 +1096,7 @@ btnWizNext.onTouch = function()
   if not requireMinLevel(2, "Wizard weiter") then refreshUI() return end
   saveCurrentStepInputToWizard()
   state.wizard.active = true
-  state.wizard.step = math.min(5, state.wizard.step + 1)
+  state.wizard.step = math.min(6, state.wizard.step + 1)
   syncWizardInputForStep()
   refreshUI()
 end
@@ -913,9 +1109,9 @@ btnWizFinish.onTouch = function()
   refreshUI()
 end
 
--- Rechte Seite: Angelegte Melder & Ausgänge verwalten / löschen
+-- Rechte Seite: Angelegte Melder & Ausgaenge inkl. Netzwerk-IO-Mapping
 local cfgRightPanel = configGroup:addChild(GUI.panel(58, 1, 48, 27, C_PANEL))
-local cfgRightTitle = configGroup:addChild(GUI.text(60, 2, C_TEXT, "KONFIGURIERTE MELDER & AUSGAENGE"))
+local cfgRightTitle = configGroup:addChild(GUI.text(60, 2, C_TEXT, "KONFIGURIERTE MELDER & AUSGAENGE (IO-MAP)"))
 
 local cfgDetHeader  = configGroup:addChild(GUI.text(60, 4, C_ACCENT, "Melder (M / H):"))
 local cfgDetLines   = {}
@@ -1103,7 +1299,7 @@ local function layoutFullScreen()
     logLines[i].hidden = (1 + i) >= botH
   end
 
-  local cfgH = math.max(22, availH)
+  local cfgH = math.max(24, availH)
   wizPanel.localX, wizPanel.localY, wizPanel.width, wizPanel.height = 2, 1, leftW, cfgH
   wizTitle.localX, wizTitle.localY = 4, 2
   wizStepBadge.localX, wizStepBadge.localY = 4, 4
@@ -1113,14 +1309,18 @@ local function layoutFullScreen()
   btnWizTypePrev.localX, btnWizTypePrev.localY = 4, 10
   btnWizTypeNext.localX, btnWizTypeNext.localY = 15, 10
   wizTypeValue.localX, wizTypeValue.localY = 27, 10
-  wizFieldLabel.localX, wizFieldLabel.localY = 4, 13
-  wizInput.localX, wizInput.localY, wizInput.width = 4, 15, math.max(20, leftW - 6)
-  btnWizBack.localX, btnWizBack.localY = 4, 18
-  btnWizNext.localX, btnWizNext.localY = 20, 18
-  btnWizFinish.localX, btnWizFinish.localY = 38, 18
-  wizHelp1.localX, wizHelp1.localY = 4, 21
-  wizHelp2.localX, wizHelp2.localY = 4, 22
-  wizHelp3.localX, wizHelp3.localY = 4, 23
+  btnWizIoPrev.localX, btnWizIoPrev.localY = 4, 12
+  btnWizIoNext.localX, btnWizIoNext.localY = 17, 12
+  wizIoValue.localX, wizIoValue.localY = 30, 12
+  btnWizLearn.localX, btnWizLearn.localY = 4, 14
+  btnWizBlink.localX, btnWizBlink.localY = 30, 14
+  wizFieldLabel.localX, wizFieldLabel.localY = 4, 16
+  wizInput.localX, wizInput.localY, wizInput.width = 4, 17, math.max(20, leftW - 6)
+  btnWizBack.localX, btnWizBack.localY = 4, 20
+  btnWizNext.localX, btnWizNext.localY = 20, 20
+  btnWizFinish.localX, btnWizFinish.localY = 38, 20
+  wizHelp1.localX, wizHelp1.localY = 4, 23
+  wizHelp2.localX, wizHelp2.localY = 4, 24
 
   cfgRightPanel.localX, cfgRightPanel.localY, cfgRightPanel.width, cfgRightPanel.height = rightX, 1, rightW, cfgH
   cfgRightTitle.localX, cfgRightTitle.localY = rightX + 2, 2
@@ -1196,7 +1396,7 @@ refreshUI = function()
           or ((det.kind == "H" and det.latched) and "EINGERRASTET (H)"
           or (det.triggered and "AUSGELOEST" or "OK"))
         row.info.text = string.format("%s [%s|%s|%s] %s -> %s",
-          det.id, det.kind, det.floor or "-", det.group or "-", det.name, statusTag)
+          det.id, det.kind, det.floor or "-", shortAddr(det.address), det.name, statusTag)
         row.btnAct.text = (det.kind == "H" and det.latched) and "Entrieg." or (det.disabled and "Einsch." or "Absch.")
       else
         row.info.hidden, row.btnTrig.hidden, row.btnAct.hidden = true, true, true
@@ -1218,17 +1418,27 @@ refreshUI = function()
     end
   else
     local w = state.wizard
-    wizStepBadge.text = string.format("Schritt %d/5 %s", w.step, w.active and "[AKTIV]" or "[BEREIT]")
+    if w.learning then
+      wizStepBadge.text = "AUTO-LEARN AKTIV: Bitte jetzt Melder/Taster ausloesen!"
+      btnWizLearn.text = "Learn stoppen"
+      btnWizLearn.colors.background = C_ALARM
+    else
+      wizStepBadge.text = string.format("Schritt %d/6 %s", w.step, w.active and "[AKTIV]" or "[BEREIT]")
+      btnWizLearn.text = "Auto-Learn (Signal)"
+      btnWizLearn.colors.background = C_WARN
+    end
+
     wizTypeValue.text = "Typ: " .. tostring(w.entryType)
-    wizSummaryTxt.text = string.format("Name: %s | Etage: %s | Gruppe: %s | S:%d",
-      (w.name ~= "" and w.name or "-"), w.floor, w.group, w.side)
+    wizIoValue.text = "IO: " .. shortAddr(w.address) .. " (" .. #state.ioBlocks .. " im Netz)"
+    wizSummaryTxt.text = string.format("Name:%s | Etage:%s | Grp:%s | IO:%s/S%d",
+      (w.name ~= "" and w.name or "-"), w.floor, w.group, shortAddr(w.address), w.side)
 
     for i = 1, 4 do
       local d = state.detectors[i]
       if d then
         local mark = (i == state.selectedDetector) and "> " or "  "
-        cfgDetLines[i].text = string.format("%s%s [%s] %s | Etage:%s | Grp:%s",
-          mark, d.id, d.kind, d.name, d.floor or "-", d.group or "-")
+        cfgDetLines[i].text = string.format("%s%s [%s] %s | %s/%s | %s:S%d",
+          mark, d.id, d.kind, d.name, d.floor or "-", d.group or "-", shortAddr(d.address), d.side or 0)
       else
         cfgDetLines[i].text = ""
       end
@@ -1236,8 +1446,8 @@ refreshUI = function()
       local o = state.outputs[i]
       if o then
         local mark = (i == state.selectedOutput) and "> " or "  "
-        cfgOutLines[i].text = string.format("%s%s [%s] %s | Etage:%s | Grp:%s | S%d",
-          mark, o.id, o.entryType or o.role, o.name, o.floor or "-", o.group or "-", o.side or 0)
+        cfgOutLines[i].text = string.format("%s%s [%s] %s | %s/%s | %s:S%d",
+          mark, o.id, o.entryType or o.role, o.name, o.floor or "-", o.group or "-", shortAddr(o.address), o.side or 0)
       else
         cfgOutLines[i].text = ""
       end
