@@ -4,667 +4,1270 @@ local Filesystem = require("Filesystem")
 local GUI = require("GUI")
 local system = require("System")
 
-local dataDir = "/BMZ/data"
-local cfgPath = dataDir .. "/bmz_state.cfg"
-local logPath = dataDir .. "/bmz_events.log"
+--------------------------------------------------------------------------------
+-- Paths & Constants
+--------------------------------------------------------------------------------
+local APP_DIR = "/Applications/BMZ-HOST.app"
+local DATA_DIR = APP_DIR .. "/data"
+local LOG_FILE = DATA_DIR .. "/bmz_events.log"
+local STATE_FILE = DATA_DIR .. "/bmz_state.cfg"
 
--- Hilfsfunktionen für MineOS Filesystem
-local function readAll(path)
-  if not Filesystem.exists(path) then
-    return nil
+local PIN_TIMEOUT = 120
+
+local PINS = {
+  [2] = "1337",
+  [3] = "9999",
+}
+
+local LEVEL_NAMES = {
+  [0] = "Stufe 0: Gast",
+  [1] = "Stufe 1: Betreiber",
+  [2] = "Stufe 2: Techniker",
+  [3] = "Stufe 3: Feuerwehr/Master",
+}
+
+-- Direkte Typ- und Ausgangs-Optionen (statt rohem Side-Blödsinn)
+local ENTRY_TYPES = {
+  "MELDER (M)",
+  "HANDMELDER (H)",
+  "RWA OUT",
+  "FST OUT",
+  "ZUKO OUT",
+  "EMA OUT",
+  "HORN OUT",
+}
+
+--------------------------------------------------------------------------------
+-- File I/O (MineOS Filesystem API)
+--------------------------------------------------------------------------------
+local function ensureDirs()
+  if Filesystem.exists(APP_DIR) and not Filesystem.isDirectory(APP_DIR) then
+    pcall(Filesystem.remove, APP_DIR)
   end
-  local stream = Filesystem.open(path, "r")
-  if not stream then
-    return nil
+  if not Filesystem.exists(APP_DIR) then
+    pcall(Filesystem.makeDirectory, APP_DIR)
   end
-  local chunks = {}
-  while true do
-    local data = Filesystem.read(stream, math.huge)
-    if not data or #data == 0 then
-      break
-    end
-    table.insert(chunks, data)
+
+  if Filesystem.exists(DATA_DIR) and not Filesystem.isDirectory(DATA_DIR) then
+    pcall(Filesystem.remove, DATA_DIR)
   end
-  Filesystem.close(stream)
-  return table.concat(chunks)
+  if not Filesystem.exists(DATA_DIR) then
+    pcall(Filesystem.makeDirectory, DATA_DIR)
+  end
 end
 
-local function writeAll(path, content)
-  local stream = Filesystem.open(path, "w")
-  if not stream then
-    return false
+local function readAll(path)
+  if type(path) ~= "string" then return nil end
+  if not Filesystem.exists(path) or Filesystem.isDirectory(path) then return nil end
+  local ok, content = pcall(Filesystem.read, path)
+  if ok and type(content) == "string" then return content end
+  return nil
+end
+
+local function writeAll(path, content, append)
+  if type(path) ~= "string" then return false, "Ungueltiger Pfad" end
+  ensureDirs()
+  if Filesystem.exists(path) and Filesystem.isDirectory(path) then
+    pcall(Filesystem.remove, path)
   end
-  Filesystem.write(stream, content)
-  Filesystem.close(stream)
+  local text = tostring(content or "")
+  if append then
+    local existing = readAll(path) or ""
+    text = existing .. text
+  end
+  local ok, err = pcall(Filesystem.write, path, text)
+  if not ok then return false, err end
   return true
 end
 
-local function serialize(value, indent)
-  indent = indent or ""
-  local t = type(value)
-  if t == "string" then
-    return string.format("%q", value)
-  elseif t == "number" or t == "boolean" then
-    return tostring(value)
-  elseif t == "table" then
-    local parts = { "{\n" }
-    local nextIndent = indent .. "  "
-    for k, v in pairs(value) do
-      local keyStr
-      if type(k) == "string" and k:match("^[%a_][%w_]*$") then
-        keyStr = k .. " = "
-      else
-        keyStr = "[" .. serialize(k, nextIndent) .. "] = "
-      end
-      table.insert(parts, nextIndent .. keyStr .. serialize(v, nextIndent) .. ",\n")
-    end
-    table.insert(parts, indent .. "}")
-    return table.concat(parts)
-  end
-  return "nil"
-end
-
-local function deserialize(str)
-  if not str or str == "" then
-    return nil
-  end
-  local chunk, err = load("return " .. str, "bmz_state", "t", {})
-  if not chunk then
-    return nil, err
-  end
-  local ok, res = pcall(chunk)
-  if not ok then
-    return nil, res
-  end
-  return res
-end
-
-local function logEvent(category, message)
-  if not Filesystem.exists(dataDir) then
-    Filesystem.makeDirectory(dataDir)
-  end
-  local existing = readAll(logPath) or ""
-  local ts = os.date and os.date("%Y-%m-%d %H:%M:%S") or string.format("%.1f", os.clock())
-  local entry = string.format("[%s] [%s] %s\n", tostring(ts), tostring(category), tostring(message))
-  writeAll(logPath, existing .. entry)
-end
-
-local function createDefaultState()
+--------------------------------------------------------------------------------
+-- State & Wizard Data
+--------------------------------------------------------------------------------
+local function defaultDetectors()
   return {
-    auth = {
-      level = 0, -- 0: Gast, 1: Bediener, 2: Techniker (1337), 3: Feuerwehr (9999)
-      pins = { [2] = "1337", [3] = "9999" },
-      lastActivity = os.clock(),
-      timeoutSeconds = 120
-    },
-    alarm = {
-      active = false,
-      triggeredZoneId = nil,
-      triggeredDetectorId = nil,
-      acknowledged = false
-    },
-    ioBlocks = {},
-    groups = {},
-    zones = {},
-    detectors = {},
-    actuators = { rwa = {}, fst = {}, zuko = {}, ema = {} }
+    { id = "M-01", kind = "M", entryType = "MELDER (M)", name = "Flur Nord Decke", floor = "EG", group = "MG-01", side = 0, triggered = false, latched = false, disabled = false },
+    { id = "M-02", kind = "M", entryType = "MELDER (M)", name = "Serverraum Rauch", floor = "UG", group = "MG-02", side = 0, triggered = false, latched = false, disabled = false },
+    { id = "H-01", kind = "H", entryType = "HANDMELDER (H)", name = "Ausgang Ost Hand", floor = "EG", group = "MG-03", side = 0, triggered = false, latched = false, disabled = false },
   }
 end
 
-local function saveState(state)
-  if not Filesystem.exists(dataDir) then
-    Filesystem.makeDirectory(dataDir)
-  end
-  local toSave = {
-    alarm = state.alarm,
-    ioBlocks = state.ioBlocks,
-    groups = state.groups,
-    zones = state.zones,
-    detectors = state.detectors,
-    actuators = state.actuators,
-    auth = {
-      pins = state.auth and state.auth.pins or { [2] = "1337", [3] = "9999" },
-      timeoutSeconds = state.auth and state.auth.timeoutSeconds or 120
-    }
+local function defaultOutputs()
+  return {
+    { id = "OUT-1", entryType = "RWA OUT",  role = "RWA",  name = "RWA Dachklappe",  floor = "DG", group = "AG-01", side = 5 },
+    { id = "OUT-2", entryType = "FST OUT",  role = "FST",  name = "Feststellanlage", floor = "EG", group = "AG-01", side = 1 },
+    { id = "OUT-3", entryType = "ZUKO OUT", role = "ZUKO", name = "Fluchttuer ZuKo", floor = "EG", group = "AG-02", side = 2 },
+    { id = "OUT-4", entryType = "EMA OUT",  role = "EMA",  name = "EMA Abschaltung", floor = "ALL", group = "AG-02", side = 3 },
+    { id = "OUT-5", entryType = "HORN OUT", role = "HORN", name = "Signalgeber/Blitz", floor = "ALL", group = "AG-03", side = 4 },
   }
-  return writeAll(cfgPath, serialize(toSave))
 end
 
-local function loadInitialState()
-  if not Filesystem.exists(dataDir) then
-    Filesystem.makeDirectory(dataDir)
+local state = {
+  activeTab = "betrieb",
+  selectedDetector = 1,
+  selectedOutput = 1,
+  authLevel = 0,
+  lastActivity = computer.uptime(),
+  alarmActive = false,
+  alarmAcked = false,
+  testMode = false,
+  overrideRWA = nil,
+  overrideFST = nil,
+  overrideZuko = nil,
+  overrideEMA = nil,
+  detectors = defaultDetectors(),
+  outputs = defaultOutputs(),
+  lastInputHigh = {},
+  logs = {},
+  confirmAction = nil,
+  confirmTitle = "",
+  confirmDetail = "",
+  -- Step-by-Step Wizard Zustand (Schritte 1..5)
+  wizard = {
+    active = false,
+    step = 1, -- 1: Typ, 2: Name, 3: Etage, 4: Meldegruppe, 5: Redstone-Seite/ID
+    entryType = "MELDER (M)",
+    name = "",
+    floor = "EG",
+    group = "MG-01",
+    side = 0,
+    id = "",
+  },
+}
+
+local function formatUptime(sec)
+  local s = math.max(0, math.floor(sec or 0))
+  local h = math.floor(s / 3600)
+  local m = math.floor((s % 3600) / 60)
+  local r = s % 60
+  return string.format("%02d:%02d:%02d", h, m, r)
+end
+
+local function appendLog(category, message)
+  local line = string.format("[%s] [%s] (%s) %s",
+    formatUptime(computer.uptime()),
+    category,
+    LEVEL_NAMES[state.authLevel] or "Stufe 0",
+    message
+  )
+  state.logs[#state.logs + 1] = line
+  if #state.logs > 200 then
+    table.remove(state.logs, 1)
   end
-  if not Filesystem.exists(logPath) then
-    writeAll(logPath, "")
+  writeAll(LOG_FILE, line .. "\n", true)
+end
+
+local function isOutputEntryType(entryType)
+  return entryType == "RWA OUT"
+    or entryType == "FST OUT"
+    or entryType == "ZUKO OUT"
+    or entryType == "EMA OUT"
+    or entryType == "HORN OUT"
+end
+
+local function roleFromEntryType(entryType)
+  if entryType == "RWA OUT" then return "RWA" end
+  if entryType == "FST OUT" then return "FST" end
+  if entryType == "ZUKO OUT" then return "ZUKO" end
+  if entryType == "EMA OUT" then return "EMA" end
+  if entryType == "HORN OUT" then return "HORN" end
+  return "NONE"
+end
+
+local function saveState()
+  local lines = {
+    "alarmActive=" .. tostring(state.alarmActive),
+    "alarmAcked=" .. tostring(state.alarmAcked),
+    "testMode=" .. tostring(state.testMode),
+    "overrideRWA=" .. tostring(state.overrideRWA),
+    "overrideFST=" .. tostring(state.overrideFST),
+    "overrideZuko=" .. tostring(state.overrideZuko),
+    "overrideEMA=" .. tostring(state.overrideEMA),
+  }
+
+  for i, d in ipairs(state.detectors) do
+    lines[#lines + 1] = string.format("det_%d=%s|%s|%s|%s|%s|%s|%s|%d",
+      i, d.id, d.kind, tostring(d.latched), tostring(d.disabled),
+      d.floor or "EG", d.group or "MG-01", d.name or "", tonumber(d.side) or 0)
   end
-  local def = createDefaultState()
-  local loaded = deserialize(readAll(cfgPath))
-  if type(loaded) == "table" then
-    for k, v in pairs(def) do
-      if loaded[k] == nil then
-        loaded[k] = v
-      end
+
+  for i, o in ipairs(state.outputs) do
+    lines[#lines + 1] = string.format("out_%d=%s|%s|%s|%s|%s|%d|%s",
+      i, o.id, o.entryType or (o.role .. " OUT"), o.role or "RWA",
+      o.floor or "EG", o.group or "AG-01", tonumber(o.side) or 0, o.name or "")
+  end
+
+  writeAll(STATE_FILE, table.concat(lines, "\n") .. "\n", false)
+end
+
+local function loadState()
+  ensureDirs()
+  local rawLog = readAll(LOG_FILE)
+  if rawLog then
+    for line in rawLog:gmatch("[^\r\n]+") do
+      state.logs[#state.logs + 1] = line
     end
-    loaded.auth = loaded.auth or def.auth
-    loaded.auth.level = 0
-    loaded.auth.pins = loaded.auth.pins or def.auth.pins
-    loaded.auth.lastActivity = os.clock()
-    loaded.auth.timeoutSeconds = loaded.auth.timeoutSeconds or 120
-    logEvent("SYSTEM", "Zustand geladen (Gast-Modus)")
-    return loaded
   end
-  saveState(def)
-  logEvent("SYSTEM", "Standardkonfiguration erstellt")
-  return def
-end
 
--- Hardware-IO (Netzwerk-Redstone-Bloecke)
-local function getProxy(address)
-  if not address or address == "" then return nil end
-  local ok, proxy = pcall(component.proxy, address)
-  return (ok and proxy) and proxy or nil
-end
+  local rawCfg = readAll(STATE_FILE)
+  if rawCfg then
+    local detByIdx = {}
+    local outByIdx = {}
+    local hasDet = false
+    local hasOut = false
 
-local function listRedstoneBlocks()
-  local blocks = {}
-  for addr, compType in component.list("redstone") do
-    table.insert(blocks, { address = addr, type = compType, label = addr:sub(1, 8) })
-  end
-  return blocks
-end
+    for line in rawCfg:gmatch("[^\r\n]+") do
+      local k, v = line:match("^([^=]+)=(.*)$")
+      if k and v then
+        if k == "alarmActive" then state.alarmActive = (v == "true")
+        elseif k == "alarmAcked" then state.alarmAcked = (v == "true")
+        elseif k == "testMode" then state.testMode = (v == "true")
+        elseif k == "overrideRWA" then state.overrideRWA = (v == "true") and true or ((v == "false") and false or nil)
+        elseif k == "overrideFST" then state.overrideFST = (v == "true") and true or ((v == "false") and false or nil)
+        elseif k == "overrideZuko" then state.overrideZuko = (v == "true") and true or ((v == "false") and false or nil)
+        elseif k == "overrideEMA" then state.overrideEMA = (v == "true") and true or ((v == "false") and false or nil)
+        else
+          local dIdx = tonumber(k:match("^det_(%d+)$"))
+          if dIdx then
+            hasDet = true
+            local id, kind, latched, disabled, floor, grp, name, side = v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|?(.*)$")
+            if id and kind then
+              detByIdx[dIdx] = {
+                id = id,
+                kind = kind,
+                entryType = (kind == "H") and "HANDMELDER (H)" or "MELDER (M)",
+                name = (name and #name > 0) and name or ("Melder " .. id),
+                floor = (floor and #floor > 0) and floor or "EG",
+                group = (grp and #grp > 0) and grp or "MG-01",
+                side = tonumber(side) or 0,
+                triggered = (latched == "true"),
+                latched = (latched == "true"),
+                disabled = (disabled == "true"),
+              }
+            end
+          end
 
-local function readInput(address, channel)
-  local proxy = getProxy(address)
-  if not proxy then return 0, false end
-  local ch = tonumber(channel) or 0
-  if ch > 0 and proxy.getBundledInput then
-    local val = proxy.getBundledInput(ch)
-    if type(val) == "number" then return val, true end
-  end
-  if proxy.getInput then
-    local ok, val = pcall(proxy.getInput, ch)
-    if ok and type(val) == "number" then return val, true end
-    local ok2, val2 = pcall(proxy.getInput)
-    if ok2 and type(val2) == "number" then return val2, true end
-  end
-  return 0, false
-end
-
-local function writeOutput(address, channel, active)
-  local proxy = getProxy(address)
-  if not proxy then return false end
-  local level = active and 15 or 0
-  local ch = tonumber(channel) or 0
-  if ch > 0 and proxy.setBundledOutput then
-    local ok = pcall(proxy.setBundledOutput, ch, level)
-    if ok then return true end
-  end
-  if proxy.setOutput then
-    local ok = pcall(proxy.setOutput, ch, level)
-    if ok then return true end
-    return pcall(proxy.setOutput, level)
-  end
-  return false
-end
-
-local function applyActuators(state)
-  if not state or not state.actuators then return end
-  local alarmActive = state.alarm and state.alarm.active or false
-  for category, list in pairs(state.actuators) do
-    if type(list) == "table" then
-      for _, act in ipairs(list) do
-        local shouldActivate = alarmActive
-        if act.manualOverride ~= nil then
-          shouldActivate = act.manualOverride
-        elseif category == "zuko" and act.releaseOnAlarm == false then
-          shouldActivate = false
+          local oIdx = tonumber(k:match("^out_(%d+)$"))
+          if oIdx then
+            hasOut = true
+            local id, etype, role, floor, grp, side, name = v:match("^([^|]+)|([^|]+)|([^|]+)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
+            if id and role then
+              outByIdx[oIdx] = {
+                id = id,
+                entryType = etype or (role .. " OUT"),
+                role = role,
+                floor = (floor and #floor > 0) and floor or "EG",
+                group = (grp and #grp > 0) and grp or "AG-01",
+                side = tonumber(side) or 0,
+                name = (name and #name > 0) and name or id,
+              }
+            end
+          end
         end
-        writeOutput(act.address, act.channel, shouldActivate)
-        act.state = shouldActivate
       end
     end
-  end
-end
 
--- Logik-Engine
-local function touchActivity(state)
-  if state and state.auth then
-    state.auth.lastActivity = os.clock()
-  end
-end
+    if hasDet then
+      local list = {}
+      local maxI = 0
+      for i in pairs(detByIdx) do if i > maxI then maxI = i end end
+      for i = 1, maxI do if detByIdx[i] then list[#list + 1] = detByIdx[i] end end
+      state.detectors = list
+      state.selectedDetector = (#list > 0) and 1 or 0
+    end
 
-local function checkTimeout(state)
-  if not state or not state.auth then return end
-  local level = state.auth.level or 0
-  if level > 0 then
-    local timeout = state.auth.timeoutSeconds or 120
-    local last = state.auth.lastActivity or os.clock()
-    if (os.clock() - last) >= timeout then
-      state.auth.level = 0
-      logEvent("AUTH", "Automatischer Logout nach 120s Inaktivitaet (Stufe 0: Gast)")
+    if hasOut then
+      local list = {}
+      local maxI = 0
+      for i in pairs(outByIdx) do if i > maxI then maxI = i end end
+      for i = 1, maxI do if outByIdx[i] then list[#list + 1] = outByIdx[i] end end
+      state.outputs = list
+      state.selectedOutput = (#list > 0) and 1 or 0
     end
   end
 end
 
-local function loginWithPin(state, pin)
-  if not state or not state.auth then return false, "Auth fehlt" end
-  local pins = state.auth.pins or { [2] = "1337", [3] = "9999" }
-  local targetLevel = nil
-  if tostring(pin) == tostring(pins[3] or "9999") then
-    targetLevel = 3
-  elseif tostring(pin) == tostring(pins[2] or "1337") then
-    targetLevel = 2
+local function clearLogFile()
+  if Filesystem.exists(LOG_FILE) then
+    pcall(Filesystem.remove, LOG_FILE)
   end
-  if targetLevel then
-    state.auth.level = targetLevel
-    state.auth.lastActivity = os.clock()
-    logEvent("AUTH", "Login Stufe " .. targetLevel)
-    return true, targetLevel
-  end
-  logEvent("AUTH", "Fehlgeschlagener PIN-Versuch")
-  return false, "Ungueltige PIN"
+  state.logs = {}
+  appendLog("PROTOKOLL", "Ereignisprotokoll geloescht")
 end
 
-local function setOperatorMode(state, enabled)
-  if not state or not state.auth then return end
-  state.auth.lastActivity = os.clock()
-  if enabled then
-    if (state.auth.level or 0) < 1 then
-      state.auth.level = 1
-      logEvent("AUTH", "Bedienermodus aktiviert (Stufe 1)")
+--------------------------------------------------------------------------------
+-- Redstone Control
+--------------------------------------------------------------------------------
+local function getRedstone()
+  if component.isAvailable("redstone") then
+    return component.redstone
+  end
+  return nil
+end
+
+local lastRedstoneValues = {}
+
+local function setSideSignal(side, strength)
+  local rs = getRedstone()
+  if not rs then return false end
+  strength = math.max(0, math.min(15, math.floor(strength or 0)))
+  if lastRedstoneValues[side] ~= strength then
+    local ok = pcall(rs.setOutput, side, strength)
+    if ok then
+      lastRedstoneValues[side] = strength
+      return true
     end
-  else
-    if (state.auth.level or 0) == 1 then
-      state.auth.level = 0
-      logEvent("AUTH", "Bedienermodus beendet (Stufe 0: Gast)")
+  end
+  return true
+end
+
+local function roleSignal(role, emergency, hornOn)
+  if role == "RWA" then
+    return ((state.overrideRWA ~= nil) and state.overrideRWA or emergency) and 15 or 0
+  elseif role == "FST" then
+    return ((state.overrideFST ~= nil) and state.overrideFST or emergency) and 15 or 0
+  elseif role == "ZUKO" then
+    return ((state.overrideZuko ~= nil) and state.overrideZuko or emergency) and 15 or 0
+  elseif role == "EMA" then
+    return ((state.overrideEMA ~= nil) and state.overrideEMA or emergency) and 15 or 0
+  elseif role == "HORN" then
+    return hornOn and 15 or 0
+  end
+  return 0
+end
+
+local function computeOutputs()
+  local emergency = state.alarmActive and (not state.testMode)
+  local hornOn = state.alarmActive and (not state.alarmAcked)
+
+  local outByRole = { FST = 0, ZUKO = 0, EMA = 0, HORN = 0, RWA = 0 }
+  local sideStrength = {}
+
+  for _, o in ipairs(state.outputs) do
+    local sig = roleSignal(o.role, emergency, hornOn)
+    if outByRole[o.role] ~= nil then
+      outByRole[o.role] = math.max(outByRole[o.role], sig)
     end
+    local s = tonumber(o.side)
+    if s and s >= 0 and s <= 5 then
+      sideStrength[s] = math.max(sideStrength[s] or 0, sig)
+    end
+  end
+
+  for side = 0, 5 do
+    setSideSignal(side, sideStrength[side] or 0)
+  end
+
+  return outByRole
+end
+
+--------------------------------------------------------------------------------
+-- Auth, Wizard & BMZ Logic
+--------------------------------------------------------------------------------
+local function touchActivity()
+  state.lastActivity = computer.uptime()
+end
+
+local function setAuthLevel(level, reason)
+  if state.authLevel ~= level then
+    state.authLevel = level
+    if level > 0 then touchActivity() end
+    if state.authLevel < 2 then
+      state.activeTab = "betrieb"
+      state.wizard.active = false
+      if state.confirmAction == "delete_detector" or state.confirmAction == "delete_output" then
+        state.confirmAction = nil
+      end
+    end
+    if state.authLevel < 3 and state.confirmAction == "clear_log" then
+      state.confirmAction = nil
+    end
+    appendLog("AUTH", (reason or "Statuswechsel") .. " -> " .. LEVEL_NAMES[level])
   end
 end
 
-local function acknowledgeAlarm(state)
-  if state and state.alarm and state.alarm.active and not state.alarm.acknowledged then
-    touchActivity(state)
-    state.alarm.acknowledged = true
-    logEvent("ALARM", "Alarm quittiert")
+local function requireMinLevel(minLevel, actionLabel)
+  if state.authLevel < minLevel then
+    appendLog("ZUGRIFF", (actionLabel or "Aktion") .. " erfordert " .. (LEVEL_NAMES[minLevel] or ("Stufe " .. minLevel)))
+    return false
+  end
+  return true
+end
+
+local function checkTimeout()
+  if state.authLevel > 0 and (computer.uptime() - state.lastActivity) >= PIN_TIMEOUT then
+    setAuthLevel(0, "Automatischer Rueckfall nach 120s Inaktivitaet")
     return true
   end
   return false
 end
 
-local function resetAlarm(state)
-  if not state or not state.alarm then return false, "Kein Alarm" end
-  touchActivity(state)
-  for _, det in ipairs(state.detectors or {}) do
-    if det.type == "H" and det.latched then
-      logEvent("ALARM", "Rueckstellung blockiert: Handmelder (H) rastend")
-      return false, "Handmelder (H) steht noch an"
+local function openConfirm(actionId, title, detail)
+  state.confirmAction = actionId
+  state.confirmTitle = title or "Loeschen bestaetigen?"
+  state.confirmDetail = detail or ""
+end
+
+local function cancelConfirm()
+  state.confirmAction = nil
+  state.confirmTitle = ""
+  state.confirmDetail = ""
+end
+
+local function recalculateAlarmFromDetectors()
+  local anyActive = false
+  for _, item in ipairs(state.detectors) do
+    if (not item.disabled) and (item.triggered or item.latched) then
+      anyActive = true
+      break
     end
   end
-  state.alarm.active = false
-  state.alarm.acknowledged = false
-  state.alarm.triggeredZoneId = nil
-  state.alarm.triggeredDetectorId = nil
-  for _, det in ipairs(state.detectors or {}) do
-    det.triggered = false
-    det.latched = false
-  end
-  applyActuators(state)
-  logEvent("ALARM", "BMZ zurueckgestellt")
-  return true, "Zurueckgestellt"
-end
-
-local function stepEngine(state)
-  if not state then return end
-  checkTimeout(state)
-  local alarmChanged = false
-  for _, det in ipairs(state.detectors or {}) do
-    local val = readInput(det.address, det.channel)
-    local threshold = tonumber(det.threshold) or 1
-    local isActive = (tonumber(val) or 0) >= threshold
-    det.lastValue = val
-    if isActive then
-      if not det.triggered then
-        det.triggered = true
-        if det.type == "H" then det.latched = true end
-        if not state.alarm.active then
-          state.alarm.active = true
-          state.alarm.acknowledged = false
-          state.alarm.triggeredZoneId = det.zoneId
-          state.alarm.triggeredDetectorId = det.id
-          alarmChanged = true
-          logEvent("ALARM", string.format("FEUERALARM Melder '%s' (%s, %s, Wert %s)",
-            tostring(det.name or det.id), tostring(det.type or "M"), tostring(det.zoneId or "-"), tostring(val)))
-        end
-      end
-    elseif det.type ~= "H" then
-      det.triggered = false
-    end
-  end
-  applyActuators(state)
-  if alarmChanged then
-    saveState(state)
+  if not anyActive and not state.testMode then
+    state.alarmActive = false
+    state.alarmAcked = false
   end
 end
 
--- UI & App
-local workspace, window = system.addWindow(GUI.filledWindow(1, 1, 120, 35, 0x1E2229))
-window.label = "BMZ-HOST SingleFile"
-
-local state = loadInitialState()
-local activeScreen = "betrieb"
-local refreshUI
-
-local function addLabel(parent, x, y, w, h, text, color)
-  local lbl = GUI.label(x, y, w, h, color or 0xE6EDF3, tostring(text))
-  parent:addChild(lbl)
-  return lbl
-end
-
-local function addButton(parent, x, y, w, h, text, bg, fg, onTouch)
-  local btn = GUI.button(x, y, w, h, bg or 0x2D333B, fg or 0xFFFFFF, bg or 0x3B434E, 0xFFFFFF, tostring(text))
-  btn.onTouch = onTouch
-  parent:addChild(btn)
-  return btn
-end
-
-local function getLevelName(level)
-  if level == 3 then return "Stufe 3: Feuerwehr"
-  elseif level == 2 then return "Stufe 2: Techniker"
-  elseif level == 1 then return "Stufe 1: Bediener" end
-  return "Stufe 0: Gast"
-end
-
-local function promptPinDialog()
-  local container = GUI.container(1, 1, workspace.width, workspace.height)
-  local panel = GUI.panel(math.floor((workspace.width - 46) / 2), math.floor((workspace.height - 11) / 2), 46, 11, 0x252A32)
-  container:addChild(panel)
-  addLabel(container, panel.x + 2, panel.y + 1, 42, 1, "PIN-LOGIN (Techniker: 1337 | Feuerwehr: 9999)", 0x58A6FF)
-  local input = GUI.input(panel.x + 2, panel.y + 3, 42, 3, 0x161B22, 0xFFFFFF, 0x6E7681, 0x161B22, 0xFFFFFF, "", "PIN eingeben...")
-  container:addChild(input)
-  local statusLbl = addLabel(container, panel.x + 2, panel.y + 6, 42, 1, "", 0xFF7B72)
-
-  addButton(container, panel.x + 2, panel.y + 7, 18, 3, "Bestaetigen", 0x238636, 0xFFFFFF, function()
-    local ok, res = loginWithPin(state, input.text)
-    if ok then
-      container:remove()
-      refreshUI()
-    else
-      statusLbl.text = tostring(res or "Falsche PIN")
-      workspace:draw()
-    end
-  end)
-
-  addButton(container, panel.x + 26, panel.y + 7, 18, 3, "Abbrechen", 0x30363D, 0xFFFFFF, function()
-    container:remove()
-    workspace:draw()
-  end)
-
-  workspace:addChild(container)
-  workspace:draw()
-end
-
-local function promptCreateDialog(title, label1, ph1, label2, ph2, onSubmit)
-  local hasSecond = (label2 ~= nil)
-  local boxH = hasSecond and 15 or 12
-  local container = GUI.container(1, 1, workspace.width, workspace.height)
-  local panel = GUI.panel(math.floor((workspace.width - 54) / 2), math.floor((workspace.height - boxH) / 2), 54, boxH, 0x252A32)
-  container:addChild(panel)
-  addLabel(container, panel.x + 2, panel.y + 1, 50, 1, title, 0x58A6FF)
-  addLabel(container, panel.x + 2, panel.y + 2, 50, 1, label1, 0x8B949E)
-  local input1 = GUI.input(panel.x + 2, panel.y + 3, 50, 3, 0x161B22, 0xFFFFFF, 0x6E7681, 0x161B22, 0xFFFFFF, "", ph1 or "")
-  container:addChild(input1)
-
-  local input2 = nil
-  local btnY = panel.y + 7
-  if hasSecond then
-    addLabel(container, panel.x + 2, panel.y + 6, 50, 1, label2, 0x8B949E)
-    input2 = GUI.input(panel.x + 2, panel.y + 7, 50, 3, 0x161B22, 0xFFFFFF, 0x6E7681, 0x161B22, 0xFFFFFF, "", ph2 or "")
-    container:addChild(input2)
-    btnY = panel.y + 11
-  end
-
-  addButton(container, panel.x + 2, btnY, 22, 3, "Anlegen", 0x238636, 0xFFFFFF, function()
-    local v1 = input1.text
-    local v2 = input2 and input2.text or nil
-    container:remove()
-    if onSubmit then onSubmit(v1, v2) end
-    refreshUI()
-  end)
-
-  addButton(container, panel.x + 30, btnY, 22, 3, "Abbrechen", 0x30363D, 0xFFFFFF, function()
-    container:remove()
-    workspace:draw()
-  end)
-
-  workspace:addChild(container)
-  workspace:draw()
-end
-
-local function renderBetrieb()
-  local w, h = window.width, window.height
-  local alarmActive = state.alarm and state.alarm.active or false
-  local acknowledged = state.alarm and state.alarm.acknowledged or false
-  local level = state.auth and state.auth.level or 0
-
-  local bannerColor = alarmActive and (acknowledged and 0x9E4700 or 0xB61827) or 0x1A472A
-  local bannerText = alarmActive and (acknowledged and "FEUERALARM (QUITTIERT)" or "FEUERALARM AKTIV!") or "NORMALBETRIEB - KEIN ALARM"
-
-  window:addChild(GUI.panel(1, 2, w, 3, bannerColor))
-  addLabel(window, 3, 3, w - 30, 1, bannerText, 0xFFFFFF)
-  addLabel(window, w - 28, 3, 26, 1, getLevelName(level), 0xFFFFFF)
-
-  local y = 6
-  addLabel(window, 3, y, w - 6, 1, string.format("Gruppen: %d | Meldergruppen: %d | Melder: %d",
-    #(state.groups or {}), #(state.zones or {}), #(state.detectors or {})), 0x9BA3B0)
-
-  if alarmActive then
-    y = y + 2
-    addLabel(window, 3, y, w - 6, 1, string.format("Ausloesung -> Melder: %s | Gruppe/Abschnitt: %s",
-      tostring(state.alarm.triggeredDetectorId or "-"), tostring(state.alarm.triggeredZoneId or "-")), 0xFF7B72)
-  end
-
-  local actY = y + 2
-  addLabel(window, 3, actY, w - 6, 1, "Aktoren-Status (RWA / FST / ZuKo / EMA):", 0xE6EDF3)
-  actY = actY + 1
-  for _, cat in ipairs({ "rwa", "fst", "zuko", "ema" }) do
-    addLabel(window, 5, actY, w - 8, 1, string.format("%s: %d konfiguriert", string.upper(cat), #((state.actuators and state.actuators[cat]) or {})), 0x8B949E)
-    actY = actY + 1
-  end
-
-  local btnY = h - 7
-  addButton(window, 3, btnY, 20, 3, "Alarm quittieren", 0x9E4700, 0xFFFFFF, function()
-    acknowledgeAlarm(state)
-    refreshUI()
-  end)
-  addButton(window, 25, btnY, 22, 3, "BMZ zurueckstellen", 0x238636, 0xFFFFFF, function()
-    resetAlarm(state)
-    refreshUI()
-  end)
-  addButton(window, 49, btnY, 22, 3, (level >= 1) and "Gast (Stufe 0)" or "Bediener (Stufe 1)", 0x2D333B, 0xFFFFFF, function()
-    setOperatorMode(state, level < 1)
-    refreshUI()
-  end)
-  addButton(window, 73, btnY, 20, 3, "PIN (1337 / 9999)", 0x1F6FEB, 0xFFFFFF, promptPinDialog)
-  addButton(window, 95, btnY, math.max(12, w - 98), 3, "Konfiguration", (level >= 2) and 0x6E40C9 or 0x30363D, 0xFFFFFF, function()
-    activeScreen = "config"
-    refreshUI()
-  end)
-end
-
-local function renderConfig()
-  local w, h = window.width, window.height
-  local level = state.auth and state.auth.level or 0
-  addLabel(window, 3, 2, w - 6, 1, "BMZ KONFIGURATION (" .. getLevelName(level) .. ")", 0x58A6FF)
-
-  if level < 2 then
-    addLabel(window, 3, 5, w - 6, 2, "Zugriff verweigert: Fuer die Konfiguration ist mindestens Techniker-Stufe 2 (PIN 1337) erforderlich.", 0xFF7B72)
-    addButton(window, 3, 9, 20, 3, "Zurueck zum Betrieb", 0x2D333B, 0xFFFFFF, function()
-      activeScreen = "betrieb"
-      refreshUI()
-    end)
+local function triggerDetector(idx, sourceLabel)
+  touchActivity()
+  local d = state.detectors[idx]
+  if not d then return end
+  if d.disabled then
+    appendLog("WARTUNG", "Melder " .. d.id .. " ist abgeschaltet (ignoriert)")
     return
   end
-
-  state._configTab = state._configTab or "io"
-  local tabs = {
-    { id = "io", label = "Redstone I/O" },
-    { id = "groups", label = "Gruppen" },
-    { id = "zones", label = "Meldergruppen" },
-    { id = "detectors", label = "Melder (M/H)" },
-    { id = "actuators", label = "Aktoren" }
-  }
-  local tx = 3
-  for _, t in ipairs(tabs) do
-    addButton(window, tx, 4, 18, 2, t.label, (state._configTab == t.id) and 0x1F6FEB or 0x2D333B, 0xFFFFFF, function()
-      state._configTab = t.id
-      refreshUI()
-    end)
-    tx = tx + 19
+  d.triggered = true
+  if d.kind == "H" then
+    d.latched = true
   end
+  state.alarmActive = true
+  state.alarmAcked = false
+  appendLog(
+    state.testMode and "TESTALARM" or "ALARM",
+    string.format("Melder %s [%s | %s | %s] %s ausgeloest%s",
+      d.id, d.kind, d.floor or "-", d.group or "-", d.name,
+      sourceLabel and (" [" .. sourceLabel .. "]") or "")
+  )
+  computeOutputs()
+  saveState()
+end
 
-  local bodyY = 7
-  if state._configTab == "io" then
-    state.ioBlocks = listRedstoneBlocks()
-    addLabel(window, 3, bodyY, w - 6, 1, "Gefundene Netzwerk-Redstone-Bloecke: " .. #state.ioBlocks, 0xE6EDF3)
-    for i, blk in ipairs(state.ioBlocks) do
-      if bodyY + i + 1 < h - 5 then
-        addLabel(window, 5, bodyY + i, w - 8, 1, string.format("%d. %s (%s)", i, tostring(blk.address), tostring(blk.type)), 0x8B949E)
-      end
-    end
-  elseif state._configTab == "groups" then
-    addLabel(window, 3, bodyY, 50, 1, "Geschoss- / Gebaeudegruppen: " .. #state.groups, 0xE6EDF3)
-    addButton(window, w - 18, bodyY, 15, 1, "+ Neu", 0x238636, 0xFFFFFF, function()
-      promptCreateDialog("Neue Gruppe", "Gruppenname", "z. B. EG / Halle A", nil, nil, function(name)
-        table.insert(state.groups, { id = "G" .. (#state.groups + 1), name = (name ~= "" and name) or ("Gruppe " .. (#state.groups + 1)) })
-        saveState(state)
-      end)
-    end)
-    for i, g in ipairs(state.groups) do
-      local rowY = bodyY + i + 1
-      if rowY < h - 5 then
-        addLabel(window, 5, rowY, w - 18, 1, string.format("[%s] %s", tostring(g.id), tostring(g.name)), 0x8B949E)
-        addButton(window, w - 10, rowY, 7, 1, "Loesch", 0x9E2A2B, 0xFFFFFF, function()
-          table.remove(state.groups, i)
-          saveState(state)
-          refreshUI()
-        end)
-      end
-    end
-  elseif state._configTab == "zones" then
-    addLabel(window, 3, bodyY, 50, 1, "Meldergruppen / Abschnitte: " .. #state.zones, 0xE6EDF3)
-    addButton(window, w - 18, bodyY, 15, 1, "+ Neu", 0x238636, 0xFFFFFF, function()
-      promptCreateDialog("Neue Meldergruppe", "Bezeichnung", "z. B. Abschnitt 01", "Gruppen-ID", "G1", function(name, gid)
-        table.insert(state.zones, {
-          id = "MG" .. (#state.zones + 1),
-          name = (name ~= "" and name) or ("Abschnitt " .. (#state.zones + 1)),
-          groupId = (gid and gid ~= "" and gid) or (state.groups[1] and state.groups[1].id) or "G1"
-        })
-        saveState(state)
-      end)
-    end)
-    for i, z in ipairs(state.zones) do
-      local rowY = bodyY + i + 1
-      if rowY < h - 5 then
-        addLabel(window, 5, rowY, w - 18, 1, string.format("[%s] %s (Gruppe: %s)", tostring(z.id), tostring(z.name), tostring(z.groupId)), 0x8B949E)
-        addButton(window, w - 10, rowY, 7, 1, "Loesch", 0x9E2A2B, 0xFFFFFF, function()
-          table.remove(state.zones, i)
-          saveState(state)
-          refreshUI()
-        end)
-      end
-    end
-  elseif state._configTab == "detectors" then
-    addLabel(window, 3, bodyY, 75, 1, "Melder (M = Automatisch, H = Handmelder rastend): " .. #state.detectors, 0xE6EDF3)
-    addButton(window, w - 18, bodyY, 15, 1, "+ Neu", 0x238636, 0xFFFFFF, function()
-      promptCreateDialog("Neuer Melder", "Name", "Rauchmelder 1", "Typ;Adresse;Kanal", "M;addr;0", function(name, spec)
-        local p = {}
-        for tok in tostring(spec or "M;;0"):gmatch("[^;]+") do table.insert(p, tok) end
-        local dType = (string.upper(tostring(p[1] or "M")) == "H") and "H" or "M"
-        table.insert(state.detectors, {
-          id = "M" .. (#state.detectors + 1),
-          name = (name ~= "" and name) or ("Melder " .. (#state.detectors + 1)),
-          type = dType,
-          zoneId = (state.zones[1] and state.zones[1].id) or "MG1",
-          address = p[2] or "",
-          channel = tonumber(p[3]) or 0,
-          threshold = 1,
-          triggered = false,
-          latched = false
-        })
-        saveState(state)
-      end)
-    end)
-    for i, d in ipairs(state.detectors) do
-      local rowY = bodyY + i + 1
-      if rowY < h - 5 then
-        addLabel(window, 5, rowY, w - 18, 1, string.format("[%s] %s | Typ %s | %s / Ch %s",
-          tostring(d.id), tostring(d.name), tostring(d.type), tostring(d.address), tostring(d.channel)), 0x8B949E)
-        addButton(window, w - 10, rowY, 7, 1, "Loesch", 0x9E2A2B, 0xFFFFFF, function()
-          table.remove(state.detectors, i)
-          saveState(state)
-          refreshUI()
-        end)
-      end
-    end
-  elseif state._configTab == "actuators" then
-    addLabel(window, 3, bodyY, 60, 1, "Aktoren (RWA, FST, ZuKo, EMA)", 0xE6EDF3)
-    addButton(window, w - 18, bodyY, 15, 1, "+ Neu", 0x238636, 0xFFFFFF, function()
-      promptCreateDialog("Neuer Aktor", "Name", "RWA Klappe 1", "Art;Adresse;Kanal", "RWA;addr;0", function(name, spec)
-        local p = {}
-        for tok in tostring(spec or "RWA;;0"):gmatch("[^;]+") do table.insert(p, tok) end
-        local cat = string.lower(tostring(p[1] or "rwa"))
-        if not state.actuators[cat] then cat = "rwa" end
-        table.insert(state.actuators[cat], {
-          id = string.upper(cat) .. (#state.actuators[cat] + 1),
-          name = (name ~= "" and name) or (string.upper(cat) .. " Aktor"),
-          address = p[2] or "",
-          channel = tonumber(p[3]) or 0,
-          releaseOnAlarm = true,
-          state = false
-        })
-        saveState(state)
-      end)
-    end)
-    local row = 1
-    for _, cat in ipairs({ "rwa", "fst", "zuko", "ema" }) do
-      for idx, a in ipairs(state.actuators[cat] or {}) do
-        local rowY = bodyY + row + 1
-        if rowY < h - 5 then
-          addLabel(window, 5, rowY, w - 18, 1, string.format("[%s] %s -> Addr %s / Ch %s",
-            string.upper(cat), tostring(a.name), tostring(a.address), tostring(a.channel)), 0x8B949E)
-          addButton(window, w - 10, rowY, 7, 1, "Loesch", 0x9E2A2B, 0xFFFFFF, function()
-            table.remove(state.actuators[cat], idx)
-            saveState(state)
-            refreshUI()
-          end)
-          row = row + 1
-        end
+local function pollRedstoneInputs()
+  local rs = getRedstone()
+  if not rs then return false end
+  local changed = false
+  for idx, d in ipairs(state.detectors) do
+    local s = tonumber(d.side)
+    if s and s >= 0 and s <= 5 and not d.disabled then
+      local ok, val = pcall(rs.getInput, s)
+      local isHigh = ok and type(val) == "number" and val > 0
+      local wasHigh = state.lastInputHigh[s] == true
+      state.lastInputHigh[s] = isHigh
+      if isHigh and not wasHigh then
+        triggerDetector(idx, "IN-S" .. s)
+        changed = true
       end
     end
   end
+  return changed
+end
 
-  addButton(window, 3, h - 4, 22, 3, "Zurueck zum Betrieb", 0x2D333B, 0xFFFFFF, function()
-    activeScreen = "betrieb"
+local function acknowledgeAlarm()
+  touchActivity()
+  if not requireMinLevel(1, "Quittieren") then return false end
+  state.alarmAcked = true
+  appendLog("QUITTIERUNG", "Akustik/Signal quittiert")
+  computeOutputs()
+  saveState()
+  return true
+end
+
+local function resetSystem()
+  touchActivity()
+  if not requireMinLevel(1, "System-Reset") then return false end
+  local remainingLatched = false
+  for _, d in ipairs(state.detectors) do
+    d.triggered = false
+    if d.kind == "H" and d.latched and (not d.disabled) then
+      remainingLatched = true
+      d.triggered = true
+    end
+  end
+  if remainingLatched then
+    state.alarmActive = true
+    state.alarmAcked = false
+    appendLog("RESET", "Reset unvollstaendig: Handmelder (H) noch eingerastet")
+  else
+    state.alarmActive = false
+    state.alarmAcked = false
+    appendLog("RESET", "BMZ zurueckgesetzt (Normalbetrieb)")
+  end
+  computeOutputs()
+  saveState()
+  return true, remainingLatched and "Handmelder (H) noch eingerastet!" or "System zurueckgesetzt"
+end
+
+local function unlatchHandDetector(idx)
+  touchActivity()
+  if not requireMinLevel(2, "Handmelder entriegeln") then return false end
+  local d = state.detectors[idx]
+  if not d or d.kind ~= "H" then return false end
+  d.latched = false
+  d.triggered = false
+  appendLog("HANDMELDER", "Handmelder " .. d.id .. " entriegelt")
+  recalculateAlarmFromDetectors()
+  computeOutputs()
+  saveState()
+  return true
+end
+
+local function toggleDetectorDisabled(idx)
+  touchActivity()
+  if not requireMinLevel(2, "Melder abschalten/einschalten") then return false end
+  local d = state.detectors[idx]
+  if not d then return false end
+  d.disabled = not d.disabled
+  if d.disabled then d.triggered = false end
+  appendLog("WARTUNG", string.format("Melder %s %s", d.id, d.disabled and "abgeschaltet" or "aktiviert"))
+  recalculateAlarmFromDetectors()
+  computeOutputs()
+  saveState()
+  return true
+end
+
+local function startWizard(defaultType)
+  local et = defaultType or "MELDER (M)"
+  local isOut = isOutputEntryType(et)
+  state.wizard.active = true
+  state.wizard.step = 1
+  state.wizard.entryType = et
+  state.wizard.name = ""
+  state.wizard.floor = "EG"
+  state.wizard.group = isOut and "AG-01" or "MG-01"
+  state.wizard.side = (et == "RWA OUT" and 5)
+    or (et == "FST OUT" and 1)
+    or (et == "ZUKO OUT" and 2)
+    or (et == "EMA OUT" and 3)
+    or (et == "HORN OUT" and 4)
+    or 0
+  state.wizard.id = ""
+end
+
+local function finishWizard()
+  local w = state.wizard
+  local nameClean = tostring(w.name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local floorClean = tostring(w.floor or "EG"):gsub("^%s+", ""):gsub("%s+$", "")
+  local groupClean = tostring(w.group or "MG-01"):gsub("^%s+", ""):gsub("%s+$", "")
+  local sideNum = math.max(0, math.min(5, math.floor(tonumber(w.side) or 0)))
+
+  if isOutputEntryType(w.entryType) then
+    local role = roleFromEntryType(w.entryType)
+    local nextNum = #state.outputs + 1
+    local idClean = tostring(w.id or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if #idClean == 0 then
+      idClean = string.format("%s-%02d", role, nextNum)
+    end
+    state.outputs[#state.outputs + 1] = {
+      id = idClean,
+      entryType = w.entryType,
+      role = role,
+      name = (#nameClean > 0) and nameClean or (w.entryType .. " " .. nextNum),
+      floor = (#floorClean > 0) and floorClean or "EG",
+      group = (#groupClean > 0) and groupClean or "AG-01",
+      side = sideNum,
+    }
+    state.selectedOutput = #state.outputs
+    appendLog("WIZARD", string.format("Ausgang angelegt: %s [%s | %s | %s] %s",
+      idClean, w.entryType, floorClean, groupClean, state.outputs[#state.outputs].name))
+  else
+    local kind = (w.entryType == "HANDMELDER (H)") and "H" or "M"
+    local nextNum = #state.detectors + 1
+    local idClean = tostring(w.id or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if #idClean == 0 then
+      idClean = string.format("%s-%02d", kind, nextNum)
+    end
+    state.detectors[#state.detectors + 1] = {
+      id = idClean,
+      kind = kind,
+      entryType = w.entryType,
+      name = (#nameClean > 0) and nameClean or ((kind == "H" and "Handmelder " or "Melder ") .. nextNum),
+      floor = (#floorClean > 0) and floorClean or "EG",
+      group = (#groupClean > 0) and groupClean or "MG-01",
+      side = sideNum,
+      triggered = false,
+      latched = false,
+      disabled = false,
+    }
+    state.selectedDetector = #state.detectors
+    appendLog("WIZARD", string.format("Melder angelegt: %s [%s | %s | %s] %s",
+      idClean, w.entryType, floorClean, groupClean, state.detectors[#state.detectors].name))
+  end
+
+  w.active = false
+  computeOutputs()
+  saveState()
+end
+
+--------------------------------------------------------------------------------
+-- Full-Screen MineOS GUI Setup
+--------------------------------------------------------------------------------
+local workspace, window = system.addWindow(GUI.filledWindow(1, 1, 1, 1, 0x1E2229))
+window.label = "BMZ-HOST - Brandmeldezentrale"
+
+local C_BG_DARK = 0x1E2229
+local C_PANEL   = 0x282D37
+local C_TEXT    = 0xF0F2F5
+local C_MUTED   = 0x9AA3B2
+local C_ALARM   = 0xC92A2A
+local C_WARN    = 0xE67700
+local C_OK      = 0x2F9E44
+local C_ACCENT  = 0x1971C2
+local C_BTN     = 0x343B48
+
+local bannerPanel   = window:addChild(GUI.panel(2, 2, 10, 3, C_OK))
+local statusLabel   = window:addChild(GUI.text(4, 3, C_TEXT, "NORMALBETRIEB - KEIN ALARM"))
+local authLabel     = window:addChild(GUI.text(56, 3, C_TEXT, LEVEL_NAMES[0] .. " | 120s"))
+local btnTabBetrieb = window:addChild(GUI.roundedButton(82, 2, 11, 1, C_ACCENT, C_TEXT, 0x1C7ED6, C_TEXT, "Betrieb"))
+local btnTabConfig  = window:addChild(GUI.roundedButton(94, 2, 11, 1, C_BTN, C_TEXT, 0x1C7ED6, C_TEXT, "Config"))
+
+local refreshUI
+local syncWizardInputForStep
+
+btnTabBetrieb.onTouch = function()
+  touchActivity()
+  state.activeTab = "betrieb"
+  refreshUI()
+end
+
+btnTabConfig.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Config-Tab") then
     refreshUI()
-  end)
+    return
+  end
+  state.activeTab = "config"
+  refreshUI()
+end
+
+--------------------------------------------------------------------------------
+-- Tab 1: Betrieb
+--------------------------------------------------------------------------------
+local betriebGroup = window:addChild(GUI.container(1, 6, 100, 30))
+
+local detPanel = betriebGroup:addChild(GUI.panel(2, 1, 54, 15, C_PANEL))
+local detTitle = betriebGroup:addChild(GUI.text(4, 2, C_TEXT, "MELDER (M = Automatisch | H = Handmelder / Latch)"))
+
+local detectorRows = {}
+for i = 1, 5 do
+  local y = 3 + (i - 1) * 2
+  local infoTxt = betriebGroup:addChild(GUI.text(4, y, C_TEXT, ""))
+  local btnTrig = betriebGroup:addChild(GUI.roundedButton(34, y, 8, 1, C_BTN, C_TEXT, C_ALARM, C_TEXT, "Ausl."))
+  local btnAct  = betriebGroup:addChild(GUI.roundedButton(43, y, 11, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Absch."))
+  detectorRows[i] = { info = infoTxt, btnTrig = btnTrig, btnAct = btnAct }
+
+  btnTrig.onTouch = function()
+    triggerDetector(i, "GUI")
+    refreshUI()
+  end
+  btnAct.onTouch = function()
+    local det = state.detectors[i]
+    if det and det.kind == "H" and det.latched then
+      unlatchHandDetector(i)
+    else
+      toggleDetectorDisabled(i)
+    end
+    refreshUI()
+  end
+end
+
+local ctrlPanel = betriebGroup:addChild(GUI.panel(58, 1, 48, 15, C_PANEL))
+local ctrlTitle = betriebGroup:addChild(GUI.text(60, 2, C_TEXT, "BEDIENUNG & BERECHTIGUNG"))
+
+local pinInput  = betriebGroup:addChild(GUI.input(60, 4, 14, 1, C_BG_DARK, C_TEXT, C_MUTED, C_BG_DARK, C_TEXT, "", "PIN"))
+local btnLogin  = betriebGroup:addChild(GUI.roundedButton(75, 4, 14, 1, C_ACCENT, C_TEXT, 0x1C7ED6, C_TEXT, "PIN Login"))
+local btnLogout = betriebGroup:addChild(GUI.roundedButton(90, 4, 14, 1, C_BTN, C_TEXT, 0x495057, C_TEXT, "Abmelden"))
+
+btnLogin.onTouch = function()
+  local entered = tostring(pinInput.text or "")
+  if entered == PINS[2] then
+    setAuthLevel(2, "PIN-Anmeldung Techniker")
+    pinInput.text = ""
+  elseif entered == PINS[3] then
+    setAuthLevel(3, "PIN-Anmeldung Feuerwehr/Master")
+    pinInput.text = ""
+  else
+    setAuthLevel(1, "Betreiber-Freigabe")
+    appendLog("AUTH", "Unbekannte PIN eingegeben -> Stufe 1 aktiv")
+    pinInput.text = ""
+  end
+  refreshUI()
+end
+
+btnLogout.onTouch = function()
+  setAuthLevel(0, "Manuelle Abmeldung")
+  refreshUI()
+end
+
+local btnAck   = betriebGroup:addChild(GUI.roundedButton(60, 6, 21, 1, C_WARN, C_TEXT, 0xF08C00, C_TEXT, "Quittieren (Stufe 1+)"))
+local btnReset = betriebGroup:addChild(GUI.roundedButton(83, 6, 21, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Reset (Stufe 1+)"))
+btnAck.onTouch = function() acknowledgeAlarm() refreshUI() end
+btnReset.onTouch = function() resetSystem() refreshUI() end
+
+local btnTestAlarm = betriebGroup:addChild(GUI.roundedButton(60, 8, 21, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Testalarm (Stufe 3)"))
+local btnClearLog  = betriebGroup:addChild(GUI.roundedButton(83, 8, 21, 1, C_BTN, C_TEXT, C_ALARM, C_TEXT, "Log loeschen (Stufe 3)"))
+
+btnTestAlarm.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(3, "Testalarm") then refreshUI() return end
+  state.testMode = not state.testMode
+  state.alarmActive = state.testMode
+  state.alarmAcked = state.testMode
+  appendLog("TESTALARM", state.testMode and "Testmodus aktiviert" or "Testmodus beendet")
+  computeOutputs()
+  saveState()
+  refreshUI()
+end
+
+btnClearLog.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(3, "Protokoll loeschen") then refreshUI() return end
+  openConfirm("clear_log", "Ereignisprotokoll loeschen?", "Alle gespeicherten Log-Eintraege werden entfernt.")
+  refreshUI()
+end
+
+local pinHint = betriebGroup:addChild(GUI.text(60, 10, C_MUTED, "PINs: 1337 = Techniker | 9999 = Feuerwehr"))
+
+local rsPanel       = betriebGroup:addChild(GUI.panel(2, 17, 54, 11, C_PANEL))
+local rsTitle       = betriebGroup:addChild(GUI.text(4, 18, C_TEXT, "AUSGAENGE (RWA / FST / ZUKO / EMA / HORN) | OVERRIDE STUFE 2+"))
+local rsStatusLabel = betriebGroup:addChild(GUI.text(4, 19, C_MUTED, ""))
+
+local function toggleOverride(fieldName, label)
+  touchActivity()
+  if not requireMinLevel(2, label .. " Override") then return end
+  local cur = state[fieldName]
+  state[fieldName] = (cur == nil) and true or ((cur == true) and false or nil)
+  appendLog("OVERRIDE", label .. " -> " .. tostring(state[fieldName]))
+  computeOutputs()
+  saveState()
+end
+
+local btnOvRWA  = betriebGroup:addChild(GUI.roundedButton(4, 21, 24, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "RWA OUT Override"))
+local btnOvFST  = betriebGroup:addChild(GUI.roundedButton(30, 21, 24, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "FST OUT Override"))
+local btnOvZUKO = betriebGroup:addChild(GUI.roundedButton(4, 23, 24, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "ZUKO OUT Override"))
+local btnOvEMA  = betriebGroup:addChild(GUI.roundedButton(30, 23, 24, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "EMA OUT Override"))
+local btnClrOv  = betriebGroup:addChild(GUI.roundedButton(4, 25, 50, 1, C_BTN, C_TEXT, C_OK, C_TEXT, "Alle Overrides auf Automatik (nil)"))
+
+btnOvRWA.onTouch  = function() toggleOverride("overrideRWA", "RWA OUT") refreshUI() end
+btnOvFST.onTouch  = function() toggleOverride("overrideFST", "FST OUT") refreshUI() end
+btnOvZUKO.onTouch = function() toggleOverride("overrideZuko", "ZUKO OUT") refreshUI() end
+btnOvEMA.onTouch  = function() toggleOverride("overrideEMA", "EMA OUT") refreshUI() end
+btnClrOv.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Overrides zuruecksetzen") then refreshUI() return end
+  state.overrideRWA, state.overrideFST, state.overrideZuko, state.overrideEMA = nil, nil, nil, nil
+  appendLog("OVERRIDE", "Alle manuellen Overrides aufgehoben")
+  computeOutputs()
+  saveState()
+  refreshUI()
+end
+
+local logPanel = betriebGroup:addChild(GUI.panel(58, 17, 48, 11, C_PANEL))
+local logTitle = betriebGroup:addChild(GUI.text(60, 18, C_TEXT, "EREIGNISPROTOKOLL (PERSISTENT)"))
+local logLines = {}
+for i = 1, 8 do
+  logLines[i] = betriebGroup:addChild(GUI.text(60, 18 + i, C_MUTED, ""))
+end
+
+--------------------------------------------------------------------------------
+-- Tab 2: Config mit detailliertem Step-by-Step-Wizard
+--------------------------------------------------------------------------------
+local configGroup = window:addChild(GUI.container(1, 6, 100, 30))
+
+-- Linke Seite: Detaillierter Step-by-Step-Wizard
+local wizPanel       = configGroup:addChild(GUI.panel(2, 1, 54, 27, C_PANEL))
+local wizTitle       = configGroup:addChild(GUI.text(4, 2, C_TEXT, "STEP-BY-STEP WIZARD (MELDER / HANDMELDER / OUT)"))
+local wizStepBadge   = configGroup:addChild(GUI.text(4, 4, C_ACCENT, "Schritt 1/5: Typ / Funktion waehlen"))
+local wizSummaryTxt  = configGroup:addChild(GUI.text(4, 6, C_MUTED, ""))
+
+local btnWizStart    = configGroup:addChild(GUI.roundedButton(4, 8, 22, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Neuer Wizard-Start"))
+local btnWizCancel   = configGroup:addChild(GUI.roundedButton(28, 8, 22, 1, C_BTN, C_TEXT, C_ALARM, C_TEXT, "Wizard abbrechen"))
+
+local btnWizTypePrev = configGroup:addChild(GUI.roundedButton(4, 10, 10, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "< Typ"))
+local btnWizTypeNext = configGroup:addChild(GUI.roundedButton(15, 10, 10, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Typ >"))
+local wizTypeValue   = configGroup:addChild(GUI.text(27, 10, C_TEXT, "MELDER (M)"))
+
+local wizFieldLabel  = configGroup:addChild(GUI.text(4, 13, C_TEXT, "Eingabe fuer aktuellen Schritt:"))
+local wizInput       = configGroup:addChild(GUI.input(4, 15, 46, 1, C_BG_DARK, C_TEXT, C_MUTED, C_BG_DARK, C_TEXT, "", "Wert eingeben..."))
+
+local btnWizBack     = configGroup:addChild(GUI.roundedButton(4, 18, 14, 1, C_BTN, C_TEXT, 0x495057, C_TEXT, "< Zurueck"))
+local btnWizNext     = configGroup:addChild(GUI.roundedButton(20, 18, 16, 1, C_ACCENT, C_TEXT, 0x1C7ED6, C_TEXT, "Weiter >"))
+local btnWizFinish   = configGroup:addChild(GUI.roundedButton(38, 18, 14, 1, C_OK, C_TEXT, 0x37B24D, C_TEXT, "Fertigstellen"))
+
+local wizHelp1 = configGroup:addChild(GUI.text(4, 21, C_MUTED, "1. Typ: Melder (M), Handmelder (H), RWA/FST/ZUKO/EMA/HORN OUT"))
+local wizHelp2 = configGroup:addChild(GUI.text(4, 22, C_MUTED, "2. Name  3. Etage (z.B. EG, OG1, UG)  4. Meldegruppe (z.B. MG-01)"))
+local wizHelp3 = configGroup:addChild(GUI.text(4, 23, C_MUTED, "5. Redstone-Seite (0..5) & optional eigene ID (z.B. M-04 / RWA-01)"))
+
+local function saveCurrentStepInputToWizard()
+  local w = state.wizard
+  local val = tostring(wizInput.text or "")
+  if w.step == 2 then
+    w.name = val
+  elseif w.step == 3 then
+    if #val > 0 then w.floor = val end
+  elseif w.step == 4 then
+    if #val > 0 then w.group = val end
+  elseif w.step == 5 then
+    local sidePart, idPart = val:match("^%s*([0-5])%s*,%s*(.-)%s*$")
+    if sidePart then
+      w.side = tonumber(sidePart) or 0
+      w.id = idPart or ""
+    else
+      local num = tonumber(val:match("^%s*([0-5])%s*$"))
+      if num then
+        w.side = num
+      elseif #val > 0 then
+        w.id = val
+      end
+    end
+  end
+end
+
+syncWizardInputForStep = function()
+  local w = state.wizard
+  if w.step == 1 then
+    wizFieldLabel.text = "Schritt 1: Waehle Typ/Funktion mit '< Typ' / 'Typ >' (oder direkt eingeben):"
+    wizInput.text = w.entryType
+  elseif w.step == 2 then
+    wizFieldLabel.text = "Schritt 2: Name des Melders / Ausgangs (z.B. Flur Rauch / RWA Dach):"
+    wizInput.text = w.name
+  elseif w.step == 3 then
+    wizFieldLabel.text = "Schritt 3: Etage (z.B. EG, OG1, UG, DG):"
+    wizInput.text = w.floor
+  elseif w.step == 4 then
+    wizFieldLabel.text = "Schritt 4: Meldegruppe / Bereich (z.B. MG-01, Zone Nord):"
+    wizInput.text = w.group
+  elseif w.step == 5 then
+    wizFieldLabel.text = "Schritt 5: Redstone-Seite 0..5 (optional 'Seite, ID', z.B. '5, RWA-02'):"
+    wizInput.text = tostring(w.side) .. ((w.id and #w.id > 0) and (", " .. w.id) or "")
+  end
+end
+
+btnWizStart.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Wizard starten") then refreshUI() return end
+  startWizard(state.wizard.entryType)
+  syncWizardInputForStep()
+  refreshUI()
+end
+
+btnWizCancel.onTouch = function()
+  touchActivity()
+  state.wizard.active = false
+  appendLog("WIZARD", "Wizard abgebrochen")
+  refreshUI()
+end
+
+local function cycleWizardType(dir)
+  touchActivity()
+  if not requireMinLevel(2, "Wizard-Typ") then refreshUI() return end
+  state.wizard.active = true
+  local idx = 1
+  for i, t in ipairs(ENTRY_TYPES) do
+    if t == state.wizard.entryType then idx = i break end
+  end
+  local nextIdx = ((idx - 1 + dir) % #ENTRY_TYPES) + 1
+  state.wizard.entryType = ENTRY_TYPES[nextIdx]
+  if state.wizard.step == 1 then
+    wizInput.text = state.wizard.entryType
+  end
+  refreshUI()
+end
+
+btnWizTypePrev.onTouch = function() cycleWizardType(-1) end
+btnWizTypeNext.onTouch = function() cycleWizardType(1) end
+
+btnWizBack.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Wizard zurueck") then refreshUI() return end
+  saveCurrentStepInputToWizard()
+  state.wizard.active = true
+  state.wizard.step = math.max(1, state.wizard.step - 1)
+  syncWizardInputForStep()
+  refreshUI()
+end
+
+btnWizNext.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Wizard weiter") then refreshUI() return end
+  saveCurrentStepInputToWizard()
+  state.wizard.active = true
+  state.wizard.step = math.min(5, state.wizard.step + 1)
+  syncWizardInputForStep()
+  refreshUI()
+end
+
+btnWizFinish.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Wizard abschliessen") then refreshUI() return end
+  saveCurrentStepInputToWizard()
+  finishWizard()
+  refreshUI()
+end
+
+-- Rechte Seite: Angelegte Melder & Ausgänge verwalten / löschen
+local cfgRightPanel = configGroup:addChild(GUI.panel(58, 1, 48, 27, C_PANEL))
+local cfgRightTitle = configGroup:addChild(GUI.text(60, 2, C_TEXT, "KONFIGURIERTE MELDER & AUSGAENGE"))
+
+local cfgDetHeader  = configGroup:addChild(GUI.text(60, 4, C_ACCENT, "Melder (M / H):"))
+local cfgDetLines   = {}
+for i = 1, 4 do
+  cfgDetLines[i] = configGroup:addChild(GUI.text(60, 4 + i, C_TEXT, ""))
+end
+
+local btnPrevDet = configGroup:addChild(GUI.roundedButton(60, 9, 14, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "< Melder"))
+local btnNextDet = configGroup:addChild(GUI.roundedButton(75, 9, 14, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Melder >"))
+local btnDelDet  = configGroup:addChild(GUI.roundedButton(90, 9, 14, 1, C_BTN, C_TEXT, C_ALARM, C_TEXT, "Loeschen"))
+
+local cfgOutHeader  = configGroup:addChild(GUI.text(60, 12, C_ACCENT, "Ausgaenge (RWA / FST / ZUKO / EMA / HORN OUT):"))
+local cfgOutLines   = {}
+for i = 1, 4 do
+  cfgOutLines[i] = configGroup:addChild(GUI.text(60, 12 + i, C_TEXT, ""))
+end
+
+local btnPrevOut = configGroup:addChild(GUI.roundedButton(60, 17, 14, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "< Ausgang"))
+local btnNextOut = configGroup:addChild(GUI.roundedButton(75, 17, 14, 1, C_BTN, C_TEXT, C_ACCENT, C_TEXT, "Ausgang >"))
+local btnDelOut  = configGroup:addChild(GUI.roundedButton(90, 17, 14, 1, C_BTN, C_TEXT, C_ALARM, C_TEXT, "Loeschen"))
+
+btnPrevDet.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Melder waehlen") then refreshUI() return end
+  if #state.detectors > 0 then
+    state.selectedDetector = ((math.max(1, state.selectedDetector) - 2) % #state.detectors) + 1
+  end
+  refreshUI()
+end
+
+btnNextDet.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Melder waehlen") then refreshUI() return end
+  if #state.detectors > 0 then
+    state.selectedDetector = (math.max(1, state.selectedDetector) % #state.detectors) + 1
+  end
+  refreshUI()
+end
+
+btnDelDet.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Melder loeschen") then refreshUI() return end
+  local d = state.detectors[state.selectedDetector]
+  if not d then refreshUI() return end
+  openConfirm("delete_detector", "Melder '" .. d.id .. "' loeschen?", d.name .. " (" .. (d.floor or "-") .. " / " .. (d.group or "-") .. ")")
+  refreshUI()
+end
+
+btnPrevOut.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Ausgang waehlen") then refreshUI() return end
+  if #state.outputs > 0 then
+    state.selectedOutput = ((math.max(1, state.selectedOutput) - 2) % #state.outputs) + 1
+  end
+  refreshUI()
+end
+
+btnNextOut.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Ausgang waehlen") then refreshUI() return end
+  if #state.outputs > 0 then
+    state.selectedOutput = (math.max(1, state.selectedOutput) % #state.outputs) + 1
+  end
+  refreshUI()
+end
+
+btnDelOut.onTouch = function()
+  touchActivity()
+  if not requireMinLevel(2, "Ausgang loeschen") then refreshUI() return end
+  local o = state.outputs[state.selectedOutput]
+  if not o then refreshUI() return end
+  openConfirm("delete_output", "Ausgang '" .. o.id .. "' loeschen?", o.name .. " (" .. (o.entryType or o.role) .. ")")
+  refreshUI()
+end
+
+--------------------------------------------------------------------------------
+-- Confirmation Modal
+--------------------------------------------------------------------------------
+local confirmGroup = window:addChild(GUI.container(1, 1, 100, 30))
+confirmGroup.hidden = true
+
+local confirmBackdrop = confirmGroup:addChild(GUI.panel(1, 1, 100, 30, 0x0B0D10))
+local confirmBox      = confirmGroup:addChild(GUI.panel(20, 8, 60, 10, C_PANEL))
+local confirmTitleTxt = confirmGroup:addChild(GUI.text(23, 10, C_ALARM, "Wirklich loeschen?"))
+local confirmDescTxt  = confirmGroup:addChild(GUI.text(23, 12, C_TEXT, ""))
+local btnConfirmYes   = confirmGroup:addChild(GUI.roundedButton(23, 15, 20, 1, C_ALARM, C_TEXT, 0xE03131, C_TEXT, "Ja, loeschen"))
+local btnConfirmNo    = confirmGroup:addChild(GUI.roundedButton(46, 15, 20, 1, C_BTN, C_TEXT, 0x495057, C_TEXT, "Abbrechen"))
+
+btnConfirmYes.onTouch = function()
+  touchActivity()
+  local act = state.confirmAction
+  cancelConfirm()
+  if act == "delete_detector" and requireMinLevel(2, "Melder loeschen") and state.detectors[state.selectedDetector] then
+    local removed = table.remove(state.detectors, state.selectedDetector)
+    state.selectedDetector = (#state.detectors > 0) and math.max(1, math.min(state.selectedDetector, #state.detectors)) or 0
+    recalculateAlarmFromDetectors()
+    appendLog("CONFIG", "Melder geloescht: " .. tostring(removed.id))
+    computeOutputs()
+    saveState()
+  elseif act == "delete_output" and requireMinLevel(2, "Ausgang loeschen") and state.outputs[state.selectedOutput] then
+    local removed = table.remove(state.outputs, state.selectedOutput)
+    state.selectedOutput = (#state.outputs > 0) and math.max(1, math.min(state.selectedOutput, #state.outputs)) or 0
+    appendLog("CONFIG", "Ausgang geloescht: " .. tostring(removed.id))
+    computeOutputs()
+    saveState()
+  elseif act == "clear_log" and requireMinLevel(3, "Protokoll loeschen") then
+    clearLogFile()
+  end
+  refreshUI()
+end
+
+btnConfirmNo.onTouch = function()
+  touchActivity()
+  cancelConfirm()
+  refreshUI()
+end
+
+--------------------------------------------------------------------------------
+-- Layout & Refresh
+--------------------------------------------------------------------------------
+local function layoutFullScreen()
+  local w = workspace.width or 108
+  local h = workspace.height or 34
+
+  window.localX, window.localY, window.width, window.height = 1, 1, w, h
+
+  local innerW = math.max(60, w - 2)
+  bannerPanel.width = innerW
+  authLabel.localX = math.max(32, w - 46)
+  btnTabBetrieb.localX = math.max(48, w - 24)
+  btnTabConfig.localX  = math.max(60, w - 12)
+
+  betriebGroup.localX, betriebGroup.localY, betriebGroup.width, betriebGroup.height = 1, 6, w, math.max(18, h - 6)
+  configGroup.localX, configGroup.localY, configGroup.width, configGroup.height   = 1, 6, w, math.max(18, h - 6)
+
+  local leftW = math.max(42, math.floor((innerW - 2) * 0.52))
+  local rightX = 2 + leftW + 2
+  local rightW = math.max(38, w - rightX - 1)
+
+  local availH = math.max(16, h - 7)
+  local topH = math.max(11, math.floor((availH - 1) * 0.54))
+  local botY = 1 + topH + 1
+  local botH = math.max(7, availH - topH - 1)
+
+  detPanel.localX, detPanel.localY, detPanel.width, detPanel.height = 2, 1, leftW, topH
+  detTitle.localX, detTitle.localY = 4, 2
+  for i = 1, 5 do
+    local y = 3 + (i - 1) * 2
+    detectorRows[i].info.localX, detectorRows[i].info.localY = 4, y
+    detectorRows[i].btnTrig.localX, detectorRows[i].btnTrig.localY = 2 + leftW - 21, y
+    detectorRows[i].btnAct.localX, detectorRows[i].btnAct.localY   = 2 + leftW - 12, y
+  end
+
+  ctrlPanel.localX, ctrlPanel.localY, ctrlPanel.width, ctrlPanel.height = rightX, 1, rightW, topH
+  ctrlTitle.localX, ctrlTitle.localY = rightX + 2, 2
+  pinInput.localX, pinInput.localY = rightX + 2, 4
+  pinInput.width = math.max(8, math.floor((rightW - 6) * 0.34))
+  btnLogin.localX, btnLogin.localY = pinInput.localX + pinInput.width + 1, 4
+  btnLogin.width = math.max(10, math.floor((rightW - 6) * 0.32))
+  btnLogout.localX, btnLogout.localY = btnLogin.localX + btnLogin.width + 1, 4
+  btnLogout.width = math.max(8, (rightX + rightW - 2) - btnLogout.localX)
+
+  local halfCtrlW = math.max(14, math.floor((rightW - 5) / 2))
+  btnAck.localX, btnAck.localY, btnAck.width = rightX + 2, 6, halfCtrlW
+  btnReset.localX, btnReset.localY, btnReset.width = rightX + 3 + halfCtrlW, 6, halfCtrlW
+  btnTestAlarm.localX, btnTestAlarm.localY, btnTestAlarm.width = rightX + 2, 8, halfCtrlW
+  btnClearLog.localX, btnClearLog.localY, btnClearLog.width = rightX + 3 + halfCtrlW, 8, halfCtrlW
+  pinHint.localX, pinHint.localY = rightX + 2, 10
+
+  rsPanel.localX, rsPanel.localY, rsPanel.width, rsPanel.height = 2, botY, leftW, botH
+  rsTitle.localX, rsTitle.localY = 4, botY + 1
+  rsStatusLabel.localX, rsStatusLabel.localY = 4, botY + 2
+  local ovHalfW = math.max(16, math.floor((leftW - 6) / 2))
+  btnOvRWA.localX, btnOvRWA.localY, btnOvRWA.width   = 4, botY + 4, ovHalfW
+  btnOvFST.localX, btnOvFST.localY, btnOvFST.width   = 5 + ovHalfW, botY + 4, ovHalfW
+  btnOvZUKO.localX, btnOvZUKO.localY, btnOvZUKO.width = 4, botY + 6, ovHalfW
+  btnOvEMA.localX, btnOvEMA.localY, btnOvEMA.width   = 5 + ovHalfW, botY + 6, ovHalfW
+  btnClrOv.localX, btnClrOv.localY, btnClrOv.width   = 4, botY + 8, leftW - 4
+
+  logPanel.localX, logPanel.localY, logPanel.width, logPanel.height = rightX, botY, rightW, botH
+  logTitle.localX, logTitle.localY = rightX + 2, botY + 1
+  for i = 1, #logLines do
+    logLines[i].localX = rightX + 2
+    logLines[i].localY = botY + 1 + i
+    logLines[i].hidden = (1 + i) >= botH
+  end
+
+  local cfgH = math.max(22, availH)
+  wizPanel.localX, wizPanel.localY, wizPanel.width, wizPanel.height = 2, 1, leftW, cfgH
+  wizTitle.localX, wizTitle.localY = 4, 2
+  wizStepBadge.localX, wizStepBadge.localY = 4, 4
+  wizSummaryTxt.localX, wizSummaryTxt.localY = 4, 6
+  btnWizStart.localX, btnWizStart.localY = 4, 8
+  btnWizCancel.localX, btnWizCancel.localY = 28, 8
+  btnWizTypePrev.localX, btnWizTypePrev.localY = 4, 10
+  btnWizTypeNext.localX, btnWizTypeNext.localY = 15, 10
+  wizTypeValue.localX, wizTypeValue.localY = 27, 10
+  wizFieldLabel.localX, wizFieldLabel.localY = 4, 13
+  wizInput.localX, wizInput.localY, wizInput.width = 4, 15, math.max(20, leftW - 6)
+  btnWizBack.localX, btnWizBack.localY = 4, 18
+  btnWizNext.localX, btnWizNext.localY = 20, 18
+  btnWizFinish.localX, btnWizFinish.localY = 38, 18
+  wizHelp1.localX, wizHelp1.localY = 4, 21
+  wizHelp2.localX, wizHelp2.localY = 4, 22
+  wizHelp3.localX, wizHelp3.localY = 4, 23
+
+  cfgRightPanel.localX, cfgRightPanel.localY, cfgRightPanel.width, cfgRightPanel.height = rightX, 1, rightW, cfgH
+  cfgRightTitle.localX, cfgRightTitle.localY = rightX + 2, 2
+  cfgDetHeader.localX, cfgDetHeader.localY = rightX + 2, 4
+  for i = 1, 4 do
+    cfgDetLines[i].localX, cfgDetLines[i].localY = rightX + 2, 4 + i
+  end
+  local rBtnW = math.max(10, math.floor((rightW - 6) / 3))
+  btnPrevDet.localX, btnPrevDet.localY, btnPrevDet.width = rightX + 2, 9, rBtnW
+  btnNextDet.localX, btnNextDet.localY, btnNextDet.width = rightX + 3 + rBtnW, 9, rBtnW
+  btnDelDet.localX, btnDelDet.localY, btnDelDet.width   = rightX + 4 + 2 * rBtnW, 9, rBtnW
+
+  cfgOutHeader.localX, cfgOutHeader.localY = rightX + 2, 12
+  for i = 1, 4 do
+    cfgOutLines[i].localX, cfgOutLines[i].localY = rightX + 2, 12 + i
+  end
+  btnPrevOut.localX, btnPrevOut.localY, btnPrevOut.width = rightX + 2, 17, rBtnW
+  btnNextOut.localX, btnNextOut.localY, btnNextOut.width = rightX + 3 + rBtnW, 17, rBtnW
+  btnDelOut.localX, btnDelOut.localY, btnDelOut.width   = rightX + 4 + 2 * rBtnW, 17, rBtnW
+
+  confirmGroup.localX, confirmGroup.localY, confirmGroup.width, confirmGroup.height = 1, 1, w, h
+  confirmBackdrop.localX, confirmBackdrop.localY, confirmBackdrop.width, confirmBackdrop.height = 1, 1, w, h
+  local boxW = math.min(64, math.max(40, w - 12))
+  local boxH = 10
+  local boxX = math.floor((w - boxW) / 2) + 1
+  local boxY = math.floor((h - boxH) / 2) + 1
+  confirmBox.localX, confirmBox.localY, confirmBox.width, confirmBox.height = boxX, boxY, boxW, boxH
+  confirmTitleTxt.localX, confirmTitleTxt.localY = boxX + 3, boxY + 2
+  confirmDescTxt.localX, confirmDescTxt.localY   = boxX + 3, boxY + 4
+  btnConfirmYes.localX, btnConfirmYes.localY = boxX + 3, boxY + 7
+  btnConfirmNo.localX, btnConfirmNo.localY   = boxX + 26, boxY + 7
 end
 
 refreshUI = function()
-  window:removeChildren()
-  if activeScreen == "betrieb" then
-    renderBetrieb()
-  else
-    renderConfig()
+  layoutFullScreen()
+  if state.authLevel < 2 then
+    state.activeTab = "betrieb"
   end
+
+  local out = computeOutputs()
+  local isBetrieb = (state.activeTab == "betrieb")
+  betriebGroup.hidden = not isBetrieb
+  configGroup.hidden = isBetrieb
+
+  btnTabBetrieb.colors.background = isBetrieb and C_ACCENT or C_BTN
+  btnTabConfig.colors.background  = (not isBetrieb) and C_ACCENT or C_BTN
+
+  if state.alarmActive and not state.testMode then
+    bannerPanel.colors.background = C_ALARM
+    statusLabel.text = state.alarmAcked and "FEUERALARM (QUITTIERT)" or "FEUERALARM AKTIV - EVAKUIERUNG / RWA"
+  elseif state.testMode then
+    bannerPanel.colors.background = C_WARN
+    statusLabel.text = "TESTALARM-MODUS AKTIV"
+  else
+    bannerPanel.colors.background = C_OK
+    statusLabel.text = "NORMALBETRIEB - KEIN ALARM"
+  end
+
+  local remText = ""
+  if state.authLevel > 0 then
+    local rem = math.max(0, math.ceil(PIN_TIMEOUT - (computer.uptime() - state.lastActivity)))
+    remText = string.format(" (%ds)", rem)
+  end
+  authLabel.text = string.format("%s%s", LEVEL_NAMES[state.authLevel] or "Stufe 0", remText)
+
+  if isBetrieb then
+    for i = 1, 5 do
+      local det = state.detectors[i]
+      local row = detectorRows[i]
+      if det then
+        row.info.hidden, row.btnTrig.hidden, row.btnAct.hidden = false, false, false
+        local statusTag = det.disabled and "ABGESCHALTET"
+          or ((det.kind == "H" and det.latched) and "EINGERRASTET (H)"
+          or (det.triggered and "AUSGELOEST" or "OK"))
+        row.info.text = string.format("%s [%s|%s|%s] %s -> %s",
+          det.id, det.kind, det.floor or "-", det.group or "-", det.name, statusTag)
+        row.btnAct.text = (det.kind == "H" and det.latched) and "Entrieg." or (det.disabled and "Einsch." or "Absch.")
+      else
+        row.info.hidden, row.btnTrig.hidden, row.btnAct.hidden = true, true, true
+      end
+    end
+
+    rsStatusLabel.text = string.format("FST:%d ZUKO:%d EMA:%d HORN:%d RWA:%d",
+      out.FST, out.ZUKO, out.EMA, out.HORN, out.RWA)
+
+    local maxLogWidth = math.max(20, (logPanel.width or 48) - 4)
+    local total = #state.logs
+    local startIdx = math.max(1, total - #logLines + 1)
+    for idx = 1, #logLines do
+      local entry = state.logs[startIdx + idx - 1] or ""
+      if #entry > maxLogWidth then
+        entry = entry:sub(#entry - maxLogWidth + 1)
+      end
+      logLines[idx].text = entry
+    end
+  else
+    local w = state.wizard
+    wizStepBadge.text = string.format("Schritt %d/5 %s", w.step, w.active and "[AKTIV]" or "[BEREIT]")
+    wizTypeValue.text = "Typ: " .. tostring(w.entryType)
+    wizSummaryTxt.text = string.format("Name: %s | Etage: %s | Gruppe: %s | S:%d",
+      (w.name ~= "" and w.name or "-"), w.floor, w.group, w.side)
+
+    for i = 1, 4 do
+      local d = state.detectors[i]
+      if d then
+        local mark = (i == state.selectedDetector) and "> " or "  "
+        cfgDetLines[i].text = string.format("%s%s [%s] %s | Etage:%s | Grp:%s",
+          mark, d.id, d.kind, d.name, d.floor or "-", d.group or "-")
+      else
+        cfgDetLines[i].text = ""
+      end
+
+      local o = state.outputs[i]
+      if o then
+        local mark = (i == state.selectedOutput) and "> " or "  "
+        cfgOutLines[i].text = string.format("%s%s [%s] %s | Etage:%s | Grp:%s | S%d",
+          mark, o.id, o.entryType or o.role, o.name, o.floor or "-", o.group or "-", o.side or 0)
+      else
+        cfgOutLines[i].text = ""
+      end
+    end
+  end
+
+  confirmGroup.hidden = (state.confirmAction == nil)
+  if state.confirmAction ~= nil then
+    confirmTitleTxt.text = state.confirmTitle
+    confirmDescTxt.text = state.confirmDetail
+  end
+
   workspace:draw()
 end
 
+loadState()
+syncWizardInputForStep()
+computeOutputs()
+appendLog("SYSTEM", "BMZ-HOST gestartet")
 refreshUI()
 
-window.eventHandler = function(workspaceRef, windowRef, event, ...)
-  if event == "touch" or event == "key_down" then
-    touchActivity(state)
+local originalEventHandler = window.eventHandler
+window.eventHandler = function(workspaceRef, windowRef, e1, e2, e3, e4, e5)
+  if originalEventHandler then
+    originalEventHandler(workspaceRef, windowRef, e1, e2, e3, e4, e5)
   end
-  stepEngine(state)
+  if e1 == "touch" or e1 == "key_down" then
+    touchActivity()
+  end
+  pollRedstoneInputs()
+  checkTimeout()
   refreshUI()
 end
